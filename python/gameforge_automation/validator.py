@@ -109,3 +109,46 @@ def validate_tauri_config(tauri_conf_path: Path) -> List[str]:
             errors.append(f"beforeBuildCommand.cwd missing package-lock.json for npm ci: {frontend_root}")
 
     return errors
+
+
+def validate_lockfile_win32_x64(lockfile_path: Path) -> List[str]:
+    """Ensure every Linux x64 native optionalDependency in package-lock.json has a win32-x64 sibling."""
+    errors: List[str] = []
+    if not lockfile_path.is_file():
+        return [f"Missing package-lock.json: {lockfile_path}"]
+    try:
+        lock = json.loads(lockfile_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"Invalid JSON in {lockfile_path}: {exc}"]
+
+    packages = lock.get("packages", {})
+    for pkg_path, meta in packages.items():
+        if not pkg_path or not isinstance(meta, dict):
+            continue
+        os_list = meta.get("os") or []
+        cpu_list = meta.get("cpu") or []
+        if "linux" in os_list and "x64" in cpu_list:
+            base = pkg_path.split("linux-x64", 1)[0]
+            has_win32 = any(
+                p.startswith(base)
+                and isinstance(m, dict)
+                and "win32" in (m.get("os") or [])
+                and "x64" in (m.get("cpu") or [])
+                for p, m in packages.items()
+            )
+            if not has_win32:
+                errors.append(f"Missing win32-x64 lockfile entry matching {pkg_path}")
+
+    required_win32 = [
+        "node_modules/@typescript/typescript-win32-x64",
+        "node_modules/@esbuild/win32-x64",
+        "node_modules/@rolldown/binding-win32-x64-msvc",
+        "node_modules/@tailwindcss/oxide-win32-x64-msvc",
+        "node_modules/lightningcss-win32-x64-msvc",
+    ]
+    for req in required_win32:
+        if req not in packages:
+            errors.append(f"Missing required Windows x64 package in lockfile: {req}")
+
+    return errors
+

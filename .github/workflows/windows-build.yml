@@ -62,8 +62,15 @@ jobs:
       - name: Install frontend dependencies (reproducible npm ci)
         run: npm ci
 
-      - name: Run TypeScript typecheck
-        run: npm run lint
+      - name: Verify TypeScript compiler on Windows x64 and run typecheck
+        shell: pwsh
+        run: |
+          npm ls typescript
+          if (-not (Test-Path "node_modules/@typescript/typescript-win32-x64")) {
+            throw "Missing @typescript/typescript-win32-x64 after npm ci!"
+          }
+          npx tsc --version
+          npm run lint
 
       - name: Run TypeScript unit tests
         run: npm test

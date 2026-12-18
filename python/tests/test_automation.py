@@ -10,6 +10,7 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from gameforge_automation.terrain import generate_heightfield_grid
 from gameforge_automation.validator import (
+    validate_lockfile_win32_x64,
     validate_python_syntax,
     validate_tauri_config,
     validate_ue5_project_dir,
@@ -26,6 +27,11 @@ class GameForgeAutomationTests(unittest.TestCase):
         tauri_conf = REPO_ROOT / "windows-studio" / "src-tauri" / "tauri.conf.json"
         errors = validate_tauri_config(tauri_conf)
         self.assertEqual(errors, [], f"Tauri config validation errors: {errors}")
+
+    def test_lockfile_contains_all_win32_x64_binaries(self) -> None:
+        lockfile = REPO_ROOT / "package-lock.json"
+        errors = validate_lockfile_win32_x64(lockfile)
+        self.assertEqual(errors, [], f"Lockfile Windows x64 errors: {errors}")
 
     def test_all_python_scripts_parse_cleanly(self) -> None:
         for py_root in [REPO_ROOT / "python", REPO_ROOT / "ue5-test-project"]:
