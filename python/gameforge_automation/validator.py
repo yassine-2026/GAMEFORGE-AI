@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from pathlib import Path
 from typing import List
 
@@ -151,4 +152,91 @@ def validate_lockfile_win32_x64(lockfile_path: Path) -> List[str]:
             errors.append(f"Missing required Windows x64 package in lockfile: {req}")
 
     return errors
+
+
+def validate_tauri_rust_commands(src_dir: Path, runtime_client_path: Path) -> List[str]:
+    """Prevent Tauri v2 E0255 macro collisions and verify command parity with runtimeClient.ts."""
+    errors: List[str] = []
+    lib_rs = src_dir / "lib.rs"
+    commands_rs = src_dir / "commands.rs"
+
+    if not lib_rs.is_file():
+        return [f"Missing Rust crate root: {lib_rs}"]
+    if not commands_rs.is_file():
+        return [f"Missing Rust commands module: {commands_rs}"]
+
+    lib_text = lib_rs.read_text(encoding="utf-8")
+    commands_text = commands_rs.read_text(encoding="utf-8")
+
+    # Guard 1: Zero #[tauri::command] in lib.rs (avoids E0255 on pub fn in crate root)
+    lib_cmd_count = len(re.findall(r"#\[tauri::command\]", lib_text))
+    if lib_cmd_count > 0:
+        errors.append(
+            f"lib.rs must not contain #[tauri::command] (found {lib_cmd_count}); move commands into commands.rs to prevent E0255."
+        )
+
+    # Guard 2: Zero glob imports of commands module in lib.rs
+    if re.search(r"^\s*(?:pub\s+)?use\s+(?:crate::)?commands::\*\s*;", lib_text, re.MULTILINE):
+        errors.append(
+            "lib.rs must not glob-import commands::* (triggers Tauri E0255 macro collision)."
+        )
+
+    # Guard 3: Ensure no other .rs file besides commands.rs defines #[tauri::command]
+    for rs_file in src_dir.rglob("*.rs"):
+        if rs_file.resolve() == commands_rs.resolve() or rs_file.resolve() == lib_rs.resolve():
+            continue
+        other_text = rs_file.read_text(encoding="utf-8")
+        if "#[tauri::command]" in other_text:
+            errors.append(f"Unexpected #[tauri::command] outside commands.rs: {rs_file}")
+
+    # Guard 4: All commands defined in commands.rs are unique (expect 19)
+    cmd_defs = re.findall(
+        r"#\[tauri::command\]\s+pub\s+(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(",
+        commands_text,
+    )
+    if len(cmd_defs) != len(set(cmd_defs)):
+        dupes = sorted({name for name in cmd_defs if cmd_defs.count(name) > 1})
+        errors.append(f"Duplicate #[tauri::command] definitions in commands.rs: {dupes}")
+    if len(cmd_defs) != 19:
+        errors.append(f"Expected 19 Tauri commands in commands.rs, found {len(cmd_defs)}: {cmd_defs}")
+
+    # Guard 5: tauri::generate_handler![...] matches commands.rs 1:1 with qualified paths
+    handler_match = re.search(r"tauri::generate_handler!\s*\[(.*?)\]", lib_text, re.DOTALL)
+    if not handler_match:
+        errors.append("lib.rs missing tauri::generate_handler![...] block")
+        return errors
+
+    raw_entries = [
+        e.strip() for e in handler_match.group(1).split(",") if e.strip()
+    ]
+    unqualified = [e for e in raw_entries if not e.startswith("commands::")]
+    if unqualified:
+        errors.append(
+            f"All generate_handler! entries must be qualified as commands::<name>; found: {unqualified}"
+        )
+
+    registered = [e.removeprefix("commands::") for e in raw_entries if e.startswith("commands::")]
+    if len(registered) != len(set(registered)):
+        dupes = sorted({name for name in registered if registered.count(name) > 1})
+        errors.append(f"Duplicate entries in tauri::generate_handler!: {dupes}")
+
+    missing_in_handler = sorted(set(cmd_defs) - set(registered))
+    extra_in_handler = sorted(set(registered) - set(cmd_defs))
+    if missing_in_handler:
+        errors.append(f"Commands defined in commands.rs but missing from generate_handler!: {missing_in_handler}")
+    if extra_in_handler:
+        errors.append(f"Commands in generate_handler! missing from commands.rs: {extra_in_handler}")
+
+    # Guard 6: Every tauriInvoke call in runtimeClient.ts maps to a registered command
+    if not runtime_client_path.is_file():
+        errors.append(f"Missing runtime client: {runtime_client_path}")
+    else:
+        client_text = runtime_client_path.read_text(encoding="utf-8")
+        invoked = sorted(set(re.findall(r"tauriInvoke(?:<[^>]+>)?\(\s*'([a-zA-Z0-9_]+)'", client_text)))
+        unknown = [name for name in invoked if name not in registered]
+        if unknown:
+            errors.append(f"runtimeClient.ts invokes unregistered Tauri commands: {unknown}")
+
+    return errors
+
 

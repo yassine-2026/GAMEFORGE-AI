@@ -13,6 +13,7 @@ from gameforge_automation.validator import (
     validate_lockfile_win32_x64,
     validate_python_syntax,
     validate_tauri_config,
+    validate_tauri_rust_commands,
     validate_ue5_project_dir,
 )
 
@@ -27,6 +28,12 @@ class GameForgeAutomationTests(unittest.TestCase):
         tauri_conf = REPO_ROOT / "windows-studio" / "src-tauri" / "tauri.conf.json"
         errors = validate_tauri_config(tauri_conf)
         self.assertEqual(errors, [], f"Tauri config validation errors: {errors}")
+
+    def test_tauri_rust_commands_prevent_e0255_and_match_client(self) -> None:
+        src_tauri_dir = REPO_ROOT / "windows-studio" / "src-tauri" / "src"
+        runtime_client = REPO_ROOT / "src" / "core" / "runtimeClient.ts"
+        errors = validate_tauri_rust_commands(src_tauri_dir, runtime_client)
+        self.assertEqual(errors, [], f"Tauri Rust command errors: {errors}")
 
     def test_lockfile_contains_all_win32_x64_binaries(self) -> None:
         lockfile = REPO_ROOT / "package-lock.json"
