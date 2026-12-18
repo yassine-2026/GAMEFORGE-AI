@@ -1,0 +1,101 @@
+"""Validation utilities for UE5 projects, Python scripts, and Tauri v2 config."""
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+from typing import List
+
+
+def validate_python_syntax(file_path: Path) -> List[str]:
+    """Parse a Python source file with AST to catch syntax errors before execution."""
+    errors: List[str] = []
+    try:
+        source = file_path.read_text(encoding="utf-8")
+        ast.parse(source, filename=str(file_path))
+    except SyntaxError as exc:
+        errors.append(f"{file_path}: SyntaxError line {exc.lineno}: {exc.msg}")
+    except OSError as exc:
+        errors.append(f"{file_path}: IOError: {exc}")
+    return errors
+
+
+def validate_ue5_project_dir(project_dir: Path) -> List[str]:
+    """Verify structural integrity of a generated or committed UE5 project directory."""
+    errors: List[str] = []
+    if not project_dir.is_dir():
+        return [f"Missing UE5 project directory: {project_dir}"]
+
+    uprojects = list(project_dir.glob("*.uproject"))
+    if len(uprojects) != 1:
+        errors.append(f"Expected exactly 1 .uproject file in {project_dir}, found {len(uprojects)}")
+        return errors
+
+    uproject_path = uprojects[0]
+    project_name = uproject_path.stem
+    try:
+        descriptor = json.loads(uproject_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"Invalid JSON in {uproject_path}: {exc}"]
+
+    if descriptor.get("FileVersion") != 3:
+        errors.append(f"{uproject_path}: Expected FileVersion 3")
+
+    modules = descriptor.get("Modules", [])
+    if not any(m.get("Name") == project_name for m in modules if isinstance(m, dict)):
+        errors.append(f"{uproject_path}: Missing Runtime module named '{project_name}'")
+
+    required_files = [
+        project_dir / "Config" / "DefaultEngine.ini",
+        project_dir / "Config" / "DefaultGame.ini",
+        project_dir / "Config" / "DefaultInput.ini",
+        project_dir / "Source" / f"{project_name}.Target.cs",
+        project_dir / "Source" / f"{project_name}Editor.Target.cs",
+        project_dir / "Source" / project_name / f"{project_name}.Build.cs",
+    ]
+    for req in required_files:
+        if not req.is_file():
+            errors.append(f"Missing required UE5 file: {req}")
+
+    default_engine = project_dir / "Config" / "DefaultEngine.ini"
+    if default_engine.is_file():
+        ini_text = default_engine.read_text(encoding="utf-8")
+        if "GameDefaultMap=" not in ini_text:
+            errors.append("Config/DefaultEngine.ini missing GameDefaultMap=")
+
+    for py_file in project_dir.rglob("*.py"):
+        errors.extend(validate_python_syntax(py_file))
+
+    return errors
+
+
+def validate_tauri_config(tauri_conf_path: Path) -> List[str]:
+    """Ensure Tauri v2 configuration exists, parses cleanly, and references existing icons."""
+    errors: List[str] = []
+    if not tauri_conf_path.is_file():
+        return [f"Missing Tauri config: {tauri_conf_path}"]
+
+    try:
+        cfg = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"Invalid JSON in {tauri_conf_path}: {exc}"]
+
+    if not cfg.get("productName"):
+        errors.append("tauri.conf.json missing productName")
+    if not cfg.get("identifier"):
+        errors.append("tauri.conf.json missing identifier")
+
+    bundle = cfg.get("bundle", {})
+    targets = bundle.get("targets", [])
+    if "nsis" not in targets and "msi" not in targets:
+        errors.append("tauri.conf.json bundle.targets must include 'nsis' or 'msi'")
+
+    icons = bundle.get("icon", [])
+    if not icons:
+        errors.append("tauri.conf.json bundle.icon array is empty")
+    for rel_icon in icons:
+        icon_file = tauri_conf_path.parent / rel_icon
+        if not icon_file.is_file() or icon_file.stat().st_size == 0:
+            errors.append(f"Missing or empty Tauri icon: {icon_file}")
+
+    return errors

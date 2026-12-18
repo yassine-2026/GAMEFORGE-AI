@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal least-privilege capability for GAMEFORGE AI desktop window. All filesystem and subprocess operations execute exclusively through allowlisted Rust commands.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

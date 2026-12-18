@@ -1,0 +1,25 @@
+{
+  "FileVersion": 3,
+  "EngineAssociation": "5.4",
+  "Category": "",
+  "Description": "GAMEFORGE AI mandatory small 3D verification project with controllable player, camera, collision, 3D environment, and AFunctionalTest.",
+  "Modules": [
+    {
+      "Name": "GameForgeTest3D",
+      "Type": "Runtime",
+      "LoadingPhase": "Default",
+      "AdditionalDependencies": [
+        "Engine",
+        "CoreUObject",
+        "EnhancedInput"
+      ]
+    }
+  ],
+  "Plugins": [
+    { "Name": "EnhancedInput", "Enabled": true },
+    { "Name": "PythonScriptPlugin", "Enabled": true },
+    { "Name": "EditorScriptingUtilities", "Enabled": true },
+    { "Name": "FunctionalTestingEditor", "Enabled": true }
+  ],
+  "TargetPlatforms": ["Windows"]
+}

@@ -1,0 +1,41 @@
+# Dependencies & builds
+node_modules/
+dist/
+build/
+coverage/
+release-artifacts/
+windows-studio/src-tauri/target/
+windows-studio/src-tauri/gen/
+
+# Local runtime workspace & generated games
+workspace/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Large local AI model weights (never commit)
+*.gguf
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+models/
+
+# Unreal Engine generated artifacts
+**/Binaries/
+**/Intermediate/
+**/DerivedDataCache/
+**/Saved/
+**/.vs/
+*.VC.db
+*.sln
+
+# Secrets & environment
+.env*
+!.env.example
+
+# Misc / tooling
+.DS_Store
+*.log
+.playwright-cli/

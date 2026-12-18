@@ -1,0 +1,136 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-x64:
+    name: Build & Verify GAMEFORGE AI (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows-studio/src-tauri
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify Windows WebView2 runtime availability
+        shell: pwsh
+        run: |
+          $wv = Get-ChildItem "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" -ErrorAction SilentlyContinue
+          if ($wv) {
+            Write-Host "WebView2 runtime detected on runner."
+          } else {
+            Write-Host "WebView2 runtime registry key not found; installer uses downloadBootstrapper mode."
+          }
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install --no-audit --no-fund
+          }
+
+      - name: Run TypeScript typecheck
+        run: npm run lint
+
+      - name: Run TypeScript unit tests
+        run: npm test
+
+      - name: Build React frontend
+        run: npm run build
+
+      - name: Run Python automation & UE5 test-project validation tests
+        shell: pwsh
+        run: python -m unittest discover -s python/tests -v
+
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: cargo test --manifest-path windows-studio/src-tauri/Cargo.toml
+
+      - name: Validate Tauri v2 configuration and icons
+        shell: pwsh
+        run: |
+          $conf = Get-Content "windows-studio/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          if (-not $conf.productName -or -not $conf.identifier) {
+            throw "Invalid Tauri configuration: missing productName or identifier."
+          }
+          foreach ($icon in $conf.bundle.icon) {
+            $iconPath = Join-Path "windows-studio/src-tauri" $icon
+            if (-not (Test-Path $iconPath)) {
+              throw "Missing required Tauri icon: $iconPath"
+            }
+          }
+          Write-Host "Tauri config and icon files verified."
+
+      - name: Build Windows x64 NSIS and MSI installers
+        working-directory: windows-studio
+        run: npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis,msi
+
+      - name: Verify installers and generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
+          $nsis = Get-ChildItem "windows-studio/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue
+          $msi  = Get-ChildItem "windows-studio/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue
+
+          if (-not $nsis -and -not $msi) {
+            throw "No Windows installer (.exe or .msi) was produced!"
+          }
+
+          $all = @($nsis) + @($msi) | Where-Object { $_ -ne $null }
+          $sums = @()
+          foreach ($file in $all) {
+            if ($file.Length -lt 100000) {
+              throw "Installer appears unexpectedly small or corrupt: $($file.FullName) ($($file.Length) bytes)"
+            }
+            Copy-Item $file.FullName -Destination "release-artifacts/" -Force
+            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLower()
+            $sums += "$hash  $($file.Name)"
+            Write-Host "Verified $($file.Name) ($($file.Length) bytes) SHA256=$hash"
+          }
+          $sums | Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Encoding UTF8
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GAMEFORGE-AI-Windows-x64-Installers
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
