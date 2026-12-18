@@ -4,9 +4,15 @@
   "version": "1.0.0",
   "identifier": "ai.gameforge.studio",
   "build": {
-    "beforeDevCommand": "npm --prefix ../.. run dev",
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../.."
+    },
     "devUrl": "http://localhost:3000",
-    "beforeBuildCommand": "npm --prefix ../.. run build",
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../.."
+    },
     "frontendDist": "../../dist"
   },
   "app": {

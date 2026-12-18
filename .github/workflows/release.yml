@@ -22,6 +22,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
 
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -38,26 +39,25 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install frontend dependencies
-        shell: pwsh
-        run: |
-          if (Test-Path "package-lock.json") {
-            npm ci
-          } else {
-            npm install --no-audit --no-fund
-          }
+      - name: Install frontend dependencies (reproducible npm ci)
+        run: npm ci
 
       - name: Run checks and build frontend
+        shell: pwsh
         run: |
           npm run lint
           npm test
           npm run build
 
       - name: Run Python validation tests
+        shell: pwsh
         run: python -m unittest discover -s python/tests -v
 
-      - name: Run Rust unit tests
-        run: cargo test --manifest-path windows-studio/src-tauri/Cargo.toml
+      - name: Check Rust compilation and run unit tests
+        shell: pwsh
+        run: |
+          cargo check --manifest-path windows-studio/src-tauri/Cargo.toml
+          cargo test --manifest-path windows-studio/src-tauri/Cargo.toml
 
       - name: Build Windows x64 installers (NSIS & MSI)
         working-directory: windows-studio

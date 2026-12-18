@@ -98,4 +98,14 @@ def validate_tauri_config(tauri_conf_path: Path) -> List[str]:
         if not icon_file.is_file() or icon_file.stat().st_size == 0:
             errors.append(f"Missing or empty Tauri icon: {icon_file}")
 
+    build_cfg = cfg.get("build", {})
+    before_build = build_cfg.get("beforeBuildCommand")
+    if isinstance(before_build, dict):
+        cwd_rel = before_build.get("cwd", ".")
+        frontend_root = (tauri_conf_path.parent / cwd_rel).resolve()
+        if not (frontend_root / "package.json").is_file():
+            errors.append(f"beforeBuildCommand.cwd missing package.json: {frontend_root}")
+        if not (frontend_root / "package-lock.json").is_file():
+            errors.append(f"beforeBuildCommand.cwd missing package-lock.json for npm ci: {frontend_root}")
+
     return errors

@@ -161,6 +161,7 @@ export class ExportManager {
     ];
     const rootFiles = [
       'package.json',
+      'package-lock.json',
       'index.html',
       'tsconfig.json',
       'vite.config.ts',

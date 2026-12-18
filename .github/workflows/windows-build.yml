@@ -32,6 +32,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
 
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,14 +59,8 @@ jobs:
             Write-Host "WebView2 runtime registry key not found; installer uses downloadBootstrapper mode."
           }
 
-      - name: Install frontend dependencies
-        shell: pwsh
-        run: |
-          if (Test-Path "package-lock.json") {
-            npm ci
-          } else {
-            npm install --no-audit --no-fund
-          }
+      - name: Install frontend dependencies (reproducible npm ci)
+        run: npm ci
 
       - name: Run TypeScript typecheck
         run: npm run lint
@@ -79,6 +74,10 @@ jobs:
       - name: Run Python automation & UE5 test-project validation tests
         shell: pwsh
         run: python -m unittest discover -s python/tests -v
+
+      - name: Check Rust compilation
+        shell: pwsh
+        run: cargo check --manifest-path windows-studio/src-tauri/Cargo.toml
 
       - name: Run Rust unit tests
         shell: pwsh
@@ -97,7 +96,7 @@ jobs:
               throw "Missing required Tauri icon: $iconPath"
             }
           }
-          Write-Host "Tauri config and icon files verified."
+          Write-Host "Tauri config ($($conf.productName) v$($conf.version)) and icon files verified."
 
       - name: Build Windows x64 NSIS and MSI installers
         working-directory: windows-studio
