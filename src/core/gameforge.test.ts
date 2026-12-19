@@ -22,7 +22,7 @@ import { GamePlanningEngine } from './planningEngine';
 import { ProjectManager, resolveInsideBase } from './projectManager';
 import { PromptUnderstandingEngine } from './promptEngine';
 import type { HardwareProfile } from './types';
-import { UnrealProjectGenerator } from './unrealGenerator';
+import { resolveUeVersionSettings, UnrealProjectGenerator } from './unrealGenerator';
 
 const ARABIC_OPEN_WORLD_PROMPT =
   'أنشئ لعبة عالم مفتوح ثلاثية الأبعاد، تحتوي على مدينة ضخمة وسيارات وشخصيات يمكن التحكم فيها، ومهمات متنوعة، ونظام شرطة، وذكاء اصطناعي للشخصيات، ورسوميات واقعية، ونظام ليل ونهار.';
@@ -285,4 +285,70 @@ test('Committed GameForgeTest3D UE5 project, Tauri v2 prerequisites, and CI work
   assert.ok(fs.existsSync(path.join(repoRoot, '.github/workflows/release.yml')));
   assert.ok(fs.existsSync(path.join(repoRoot, '.github/workflows/ue5-self-hosted-test.yml')));
 });
+
+test('Dynamic UE5 version resolver maps 5.3, 5.4, and 5.5+ accurately', () => {
+  const v53 = resolveUeVersionSettings('5.3.2');
+  assert.equal(v53.engineAssociation, '5.3');
+  assert.equal(v53.buildSettingsVersion, 'BuildSettingsVersion.V4');
+  assert.equal(v53.includeOrderVersion, 'EngineIncludeOrderVersion.Unreal5_3');
+
+  const v54 = resolveUeVersionSettings('5.4');
+  assert.equal(v54.engineAssociation, '5.4');
+  assert.equal(v54.buildSettingsVersion, 'BuildSettingsVersion.V5');
+  assert.equal(v54.includeOrderVersion, 'EngineIncludeOrderVersion.Unreal5_4');
+
+  const v55 = resolveUeVersionSettings('UE_5.5.1');
+  assert.equal(v55.engineAssociation, '5.5');
+  assert.equal(v55.buildSettingsVersion, 'BuildSettingsVersion.V5');
+  assert.equal(v55.includeOrderVersion, 'EngineIncludeOrderVersion.Unreal5_5');
+});
+
+test('10-phase pipeline writes honest 16-test acceptance_report.json (no fake PASS)', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-accept-'));
+  try {
+    const core = new ApplicationCore(tempRoot);
+    const res = await core.createAndVerifyGameProject({
+      prompt: ARABIC_OPEN_WORLD_PROMPT,
+      clarifications: { combatMode: 'non_combat' },
+    });
+    assert.ok(res.project && res.trace);
+    assert.equal(res.trace.phases?.length, 10);
+    assert.equal(res.trace.acceptanceReport?.suiteName, 'GAMEFORGE_AI_END_TO_END_ACCEPTANCE_TEST');
+    assert.equal(res.trace.acceptanceReport?.tests.length, 16);
+
+    const reportPath = path.join(res.project.rootPath, 'acceptance_report.json');
+    assert.ok(fs.existsSync(reportPath));
+    const report = res.trace.acceptanceReport!;
+    assert.equal(
+      report.summary.passed + report.summary.failed + report.summary.blocked + report.summary.notRun,
+      16,
+    );
+
+    // On this Linux container without UE5/Blender, native steps must be BLOCKED or NOT_RUN (never fake PASS)
+    const test6 = report.tests.find((t) => t.id === 'TEST_6');
+    const test11 = report.tests.find((t) => t.id === 'TEST_11');
+    const test15 = report.tests.find((t) => t.id === 'TEST_15');
+    if (!report.environment.blenderDetected) {
+      assert.equal(test6?.status, 'BLOCKED');
+    }
+    if (!report.environment.unrealEngineDetected) {
+      assert.equal(test11?.status, 'BLOCKED');
+    }
+    assert.equal(test15?.status, 'NOT_RUN');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Multiplayer requests are honestly flagged covered: false in requirement parity', async () => {
+  const engine = new PromptUnderstandingEngine();
+  const { specification } = await engine.analyzePrompt(
+    'Build a 3D open world multiplayer game with city roads, traffic, vehicles, and missions.',
+  );
+  const parity = engine.evaluateRequirementParity(specification);
+  const mp = parity.find((p) => p.requirement.toLowerCase().includes('multiplayer'));
+  assert.ok(mp, 'Expected multiplayer requirement entry in parity list');
+  assert.equal(mp.covered, false);
+});
+
 

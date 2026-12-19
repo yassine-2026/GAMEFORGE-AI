@@ -10,8 +10,8 @@ use crate::{
     classify_hardware_profile, ensure_path_inside_project, infer_gpu_vendor, inspect_ue_root,
     parse_launcher_installed_dat, studio_paths_internal, validate_local_ollama_endpoint,
     validate_model_tag, validate_project_name, validate_winget_package, CommandExecutionOutput,
-    InstallStateRecord, OllamaStatusSnapshot, ProjectFileInput, StudioPaths, ToolchainSnapshot,
-    UnrealInstallation, WindowsHardwareSnapshot, OLLAMA_DEFAULT_ENDPOINT,
+    ExportedAssetInfo, InstallStateRecord, OllamaStatusSnapshot, ProjectFileInput, StudioPaths,
+    ToolchainSnapshot, UnrealInstallation, WindowsHardwareSnapshot, OLLAMA_DEFAULT_ENDPOINT,
 };
 
 #[tauri::command]
@@ -655,6 +655,9 @@ pub fn run_blender_script(
     }
     let root = Path::new(&project_root);
     let script = ensure_path_inside_project(root, &script_rel_path)?;
+    if !script.is_file() {
+        return Err(format!("Blender script not found: {}", script_rel_path));
+    }
     let export_dir = ensure_path_inside_project(root, &export_rel_dir)?;
     std::fs::create_dir_all(&export_dir).map_err(|e| e.to_string())?;
 
@@ -693,7 +696,13 @@ pub fn run_ue5_python_script(
     }
     let root = Path::new(&project_root);
     let uproject = ensure_path_inside_project(root, &uproject_name)?;
+    if !uproject.is_file() {
+        return Err(format!("Target .uproject not found: {}", uproject_name));
+    }
     let script = ensure_path_inside_project(root, &script_rel_path)?;
+    if !script.is_file() {
+        return Err(format!("UE5 Python script not found: {}", script_rel_path));
+    }
 
     let py_arg = format!(
         "-ExecutePythonScript={}",
@@ -706,16 +715,134 @@ pub fn run_ue5_python_script(
             "-unattended",
             "-nopause",
             "-NullRHI",
+            "-Log",
         ])
         .output()
         .map_err(|e| format!("UnrealEditor-Cmd execution error: {}", e))?;
 
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let combined_lower = format!("{}\n{}", stdout, stderr).to_lowercase();
+    let python_error = combined_lower.contains("logpython: error:")
+        || combined_lower.contains("traceback (most recent call last):");
+    let success = output.status.success() && !python_error;
+
     Ok(CommandExecutionOutput {
-        success: output.status.success(),
+        success,
         exit_code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        stdout,
+        stderr,
     })
+}
+
+#[tauri::command]
+pub fn run_ue5_automation_tests(
+    editor_cmd_path: String,
+    project_root: String,
+    project_name: String,
+) -> Result<CommandExecutionOutput, String> {
+    let safe_name = validate_project_name(&project_name)?;
+    let editor = Path::new(&editor_cmd_path);
+    if !editor.exists()
+        || editor.file_name().and_then(|n| n.to_str()) != Some("UnrealEditor-Cmd.exe")
+    {
+        return Err("Invalid UnrealEditor-Cmd.exe path.".to_string());
+    }
+    let root = Path::new(&project_root);
+    let uproject = ensure_path_inside_project(root, &format!("{}.uproject", safe_name))?;
+    if !uproject.is_file() {
+        return Err("Target .uproject file does not exist.".to_string());
+    }
+    let exec_cmd = format!("-ExecCmds=Automation RunTests {}; Quit", safe_name);
+    let output = Command::new(editor)
+        .args([
+            uproject.to_str().ok_or("Invalid uproject path")?,
+            &exec_cmd,
+            "-unattended",
+            "-nopause",
+            "-NullRHI",
+            "-Log",
+        ])
+        .output()
+        .map_err(|e| format!("UnrealEditor-Cmd automation error: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let lower = format!("{}\n{}", stdout, stderr).to_lowercase();
+    let failed_marker = lower.contains("test failed") || lower.contains("result={fail}");
+
+    Ok(CommandExecutionOutput {
+        success: output.status.success() && !failed_marker,
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+    })
+}
+
+#[tauri::command]
+pub fn verify_exported_assets(
+    project_root: String,
+    rel_dir: String,
+) -> Result<Vec<ExportedAssetInfo>, String> {
+    let root = Path::new(&project_root);
+    let dir = ensure_path_inside_project(root, &rel_dir)?;
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut imported_names = std::collections::HashSet::new();
+    let manifest_path = dir.join("import_manifest.json");
+    if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(arr) = val.get("importedAssets").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let ok = item
+                        .get("imported")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if ok {
+                        if let Some(fname) = item.get("file").and_then(|v| v.as_str()) {
+                            imported_names.insert(fname.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut results = Vec::new();
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if ext != "fbx" && ext != "gltf" && ext != "glb" {
+            continue;
+        }
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        let rel = p
+            .strip_prefix(&canonical_root)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        results.push(ExportedAssetInfo {
+            imported_into_ue5: imported_names.contains(&file_name.to_lowercase()),
+            file_name,
+            relative_path: rel,
+            size_bytes,
+            non_empty: size_bytes > 0,
+        });
+    }
+    results.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    Ok(results)
 }
 
 #[tauri::command]

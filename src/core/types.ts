@@ -1,4 +1,4 @@
-export type Language = 'ar' | 'en';
+export type Language = 'ar' | 'en' | 'fr';
 
 export type GpuVendor = 'NVIDIA' | 'AMD' | 'Intel' | 'Unknown';
 
@@ -335,16 +335,86 @@ export interface RequirementParityItem {
   covered: boolean;
 }
 
+export type AcceptanceTestStatus = 'PASS' | 'FAIL' | 'BLOCKED' | 'NOT_RUN';
+
+export interface AcceptanceTestItem {
+  id: string;
+  title: string;
+  status: AcceptanceTestStatus;
+  detail: string;
+  evidence?: string;
+}
+
+export interface AcceptanceTestReport {
+  suiteName: 'GAMEFORGE_AI_END_TO_END_ACCEPTANCE_TEST';
+  projectName: string;
+  projectSlug: string;
+  executedAt: string;
+  environment: {
+    osPlatform: string;
+    unrealEngineDetected: boolean;
+    unrealVersion: string | null;
+    blenderDetected: boolean;
+    ollamaRunning: boolean;
+  };
+  summary: {
+    total: number;
+    passed: number;
+    failed: number;
+    blocked: number;
+    notRun: number;
+  };
+  tests: AcceptanceTestItem[];
+}
+
+export type ExecutionPhaseKey =
+  | 'ANALYZE'
+  | 'PLAN'
+  | 'PROJECT'
+  | 'ASSETS'
+  | 'IMPORT'
+  | 'GAMEPLAY'
+  | 'BUILD'
+  | 'REPAIR'
+  | 'TEST'
+  | 'PACKAGE';
+
+export interface ExecutionPhaseRecord {
+  index: number;
+  key: ExecutionPhaseKey;
+  title: {
+    ar: string;
+    en: string;
+    fr: string;
+  };
+  status: PipelineStepStatus;
+  detail: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+export interface AssetVerificationRecord {
+  fileName: string;
+  relativePath: string;
+  sizeBytes: number;
+  nonEmpty: boolean;
+  importedIntoUe5: boolean;
+}
+
 export interface AutonomousBuildTrace {
   projectSlug: string;
   startedAt: string;
   completedAt: string;
   steps: PipelineStepRecord[];
+  phases?: ExecutionPhaseRecord[];
   requirementParity: RequirementParityItem[];
   readyForWin64Play: boolean;
+  createdAssets?: AssetVerificationRecord[];
+  executionLogs?: string[];
+  acceptanceReport?: AcceptanceTestReport;
+  cancelled?: boolean;
   finalSummary: {
     ar: string;
     en: string;
   };
 }
-

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { buildAcceptanceTestReport } from './acceptanceTest';
 import {
   AIModelManager,
   selectOptimalModelsForHardware,
@@ -25,7 +26,9 @@ import {
   type PromptClarificationAnswers,
 } from './promptEngine';
 import type {
+  AssetVerificationRecord,
   AutonomousBuildTrace,
+  ExecutionPhaseRecord,
   GameProjectRecord,
   HardwareProfile,
   InstallerStageResult,
@@ -64,6 +67,28 @@ function create17PipelineSteps(): PipelineStepRecord[] {
     status: 'pending',
     detail: '',
     timestamp: now,
+  }));
+}
+
+function create10ExecutionPhases(): ExecutionPhaseRecord[] {
+  const defs: Array<{ key: ExecutionPhaseRecord['key']; ar: string; en: string; fr: string }> = [
+    { key: 'ANALYZE', ar: 'تحليل الوصف والمتطلبات', en: 'Analyze prompt & requirements', fr: 'Analyser la demande' },
+    { key: 'PLAN', ar: 'بناء خطة التطوير ومخطط الاعتماديات', en: 'Plan systems & dependencies', fr: 'Planifier l’architecture' },
+    { key: 'PROJECT', ar: 'إنشاء مشروع Unreal Engine 5', en: 'Create Unreal Engine 5 project', fr: 'Créer le projet UE5' },
+    { key: 'ASSETS', ar: 'توليد الأصول 3D عبر Blender', en: 'Generate 3D assets via Blender', fr: 'Générer les assets 3D (Blender)' },
+    { key: 'IMPORT', ar: 'استيراد الأصول وبناء المستوى داخل UE5', en: 'Import assets & assemble UE5 level', fr: 'Importer et assembler le niveau UE5' },
+    { key: 'GAMEPLAY', ar: 'توليد وربط أنظمة اللعب C++', en: 'Wire C++ gameplay subsystems', fr: 'Connecter les systèmes C++' },
+    { key: 'BUILD', ar: 'البناء عبر UnrealBuildTool', en: 'Compile via UnrealBuildTool', fr: 'Compiler via UnrealBuildTool' },
+    { key: 'REPAIR', ar: 'الفحص والإصلاح التلقائي (AUTO FIX)', en: 'AutoQA & AUTO FIX repair', fr: 'AutoQA et réparation automatique' },
+    { key: 'TEST', ar: 'تشغيل الاختبارات وتقرير القبول', en: 'Run tests & acceptance report', fr: 'Tests et rapport d’acceptation' },
+    { key: 'PACKAGE', ar: 'تجهيز الحزمة والتصدير لـ Windows', en: 'Prepare archive & Win64 export', fr: 'Préparer l’archive et l’export Win64' },
+  ];
+  return defs.map((d, idx) => ({
+    index: idx + 1,
+    key: d.key,
+    title: { ar: d.ar, en: d.en, fr: d.fr },
+    status: 'pending',
+    detail: '',
   }));
 }
 
@@ -445,6 +470,12 @@ export class ApplicationCore {
   }> {
     const startedAt = new Date().toISOString();
     const steps = create17PipelineSteps();
+    const phases = create10ExecutionPhases();
+    const executionLogs: string[] = [];
+    const log = (msg: string) => {
+      executionLogs.push(`[${new Date().toISOString()}] ${msg}`);
+      this.logger.info('Pipeline', msg);
+    };
     const updateStep = (
       id: number,
       status: PipelineStepRecord['status'],
@@ -460,12 +491,34 @@ export class ApplicationCore {
         };
       }
     };
+    const updatePhase = (
+      key: ExecutionPhaseRecord['key'],
+      status: ExecutionPhaseRecord['status'],
+      detail: string,
+    ) => {
+      const idx = phases.findIndex((p) => p.key === key);
+      if (idx >= 0) {
+        const now = new Date().toISOString();
+        phases[idx] = {
+          ...phases[idx],
+          status,
+          detail,
+          startedAt: phases[idx].startedAt ?? now,
+          finishedAt: status === 'running' ? undefined : now,
+        };
+      }
+    };
 
     const hw = await this.hardwareDetector.detect(this.projectManager.getProjectsRoot());
     const modelPair = selectOptimalModelsForHardware(hw, Boolean(params.economyMode));
+    const toolchain = await this.buildManager.detectToolchain(
+      this.installPaths.unrealEnginePath,
+      this.installPaths.blenderPath,
+    );
+    log(`Host detected: ${hw.osPlatform} ${hw.osArch}, RAM ${hw.totalRamGb}GB, GPU ${hw.gpuName}, UE5=${toolchain.unrealVersion ?? 'not found'}, Blender=${toolchain.blenderFound ? toolchain.blenderVersion : 'not found'}`);
 
-    // Step 1: Analyze prompt
-    this.logger.info('PromptEngine', `Analyzing prompt (${params.prompt.length} chars)`);
+    // PHASE 1 — ANALYZE
+    updatePhase('ANALYZE', 'running', 'Analyzing prompt...');
     const analysis = await this.promptEngine.analyzePrompt(params.prompt, {
       modelManager: this.modelManager,
       plannerModelTag: modelPair.planner.ollamaTag,
@@ -489,28 +542,29 @@ export class ApplicationCore {
       };
     }
 
-    // Step 2: Game Specification & Parity check
     const parity = this.promptEngine.evaluateRequirementParity(spec);
     updateStep(
       2,
-      'completed',
+      parity.every((p) => p.covered) ? 'completed' : 'warning',
       `Parity verified: ${parity.filter((p) => p.covered).length}/${parity.length} requirements mapped`,
     );
+    updatePhase('ANALYZE', 'completed', `${spec.detectedLanguage} · ${spec.genre} · ${parity.filter((p) => p.covered).length}/${parity.length} mapped`);
 
-    // Step 3: Execution plan
+    // PHASE 2 — PLAN
     const plan = this.planningEngine.createExecutionPlan(
       spec,
       analysis.usedLocalModel ?? 'deterministic-multilingual-planner',
     );
     updateStep(3, 'completed', `${plan.subsystems.length} subsystems across ${plan.phases.length} phases`);
+    updatePhase('PLAN', 'completed', `${plan.subsystems.length} subsystems · ${plan.phases.length} build phases`);
 
-    // Step 4 & 5: Create UE5 Project & configs
-    const baseFiles = this.unrealGenerator.generateBaseProject(spec);
-    updateStep(4, 'completed', `${spec.projectName}.uproject generated`);
-    updateStep(5, 'completed', `Target.cs, Build.cs, DefaultEngine/Game/Input.ini prepared`);
+    // PHASE 3 — PROJECT (dynamic UE5 version)
+    const baseFiles = this.unrealGenerator.generateBaseProject(spec, toolchain.unrealVersion);
+    updateStep(4, 'completed', `${spec.projectName}.uproject (UE ${toolchain.unrealVersion ?? '5.4 target'})`);
+    updateStep(5, 'completed', `Target.cs, Build.cs, DefaultEngine/Game/Input/Editor.ini, GDD/TDD`);
+    updatePhase('PROJECT', 'completed', `${spec.projectName}.uproject + configs + GDD/TDD`);
 
-    // Step 6: Code subsystems
-    // Free Ollama model memory if UE5/coder swap is needed
+    // PHASE 6 (source prep) — Generate C++ gameplay subsystems
     const codeResult = await this.codeGenerator.generateSubsystemFiles(spec, {
       modelManager: this.modelManager,
       coderModelTag: modelPair.coder.ollamaTag,
@@ -518,30 +572,24 @@ export class ApplicationCore {
     });
     updateStep(6, 'completed', `${codeResult.files.length} C++ headers, sources & tests generated`);
 
-    // Step 7: Asset scripts (Blender bpy + UE5 importer)
+    // Prepare Blender & UE5 Python scripts
     const assetResult = this.assetPipeline.generateAssetScripts(spec);
     updateStep(7, 'completed', `${assetResult.files.length} Blender/UE5 asset scripts prepared`);
-
-    // Step 8: Wire systems
     let allFiles = [...baseFiles, ...codeResult.files, ...assetResult.files];
     updateStep(8, 'completed', `Cross-referenced GameMode, PlayerController, Character & subsystems`);
+    updatePhase('GAMEPLAY', 'completed', `${codeResult.files.length} C++ files wired across ${spec.requiredSubsystems.length} subsystems`);
 
-    // Step 9: Build Check (real UBT if UE5 installed on host)
-    const toolchain = await this.buildManager.detectToolchain(
-      this.installPaths.unrealEnginePath,
-      this.installPaths.blenderPath,
-    );
-
-    // Run static Auto QA first
+    // Static Auto QA + AUTO FIX before persisting
     let qaReport = this.autoQA.runVerification(spec, allFiles, {
       unrealEngineDetected: toolchain.unrealEngineFound,
       compileCheckExecuted: false,
       assetLimitations: assetResult.limitations,
     });
-
-    // Step 10 & 11: Analyze & AUTO FIX
+    let repairAttempted = false;
+    let repairResolved = false;
     let backups: Array<{ backupId: string; filePath: string; content: string }> = [];
     if (!qaReport.overallPassed) {
+      repairAttempted = true;
       updateStep(10, 'warning', `Detected ${qaReport.failedChecks.length} issue(s)`);
       const repaired = this.errorRepair.repairProject(
         spec,
@@ -552,17 +600,20 @@ export class ApplicationCore {
       allFiles = repaired.files;
       qaReport = repaired.report;
       backups = repaired.backups;
+      repairResolved = qaReport.overallPassed;
       updateStep(
         11,
         qaReport.overallPassed ? 'completed' : 'failed',
         `AUTO FIX attempted ${repaired.attempts.length} safe patch(es) with backups`,
       );
+      updatePhase('REPAIR', qaReport.overallPassed ? 'completed' : 'failed', `AUTO FIX ran ${repaired.attempts.length} patch(es)`);
     } else {
       updateStep(10, 'completed', 'Zero structural/UHT errors detected');
       updateStep(11, 'skipped', 'No automated patches needed');
+      updatePhase('REPAIR', 'skipped', 'Zero structural defects required repair');
     }
 
-    // Persist project to disk before optional native UBT build
+    // Persist project to disk before running external Blender / UE5 tools
     let record = this.projectManager.saveGeneratedProject(
       spec,
       plan,
@@ -572,21 +623,72 @@ export class ApplicationCore {
       backups,
     );
 
+    // PHASE 4 — ASSETS (real Blender headless execution if installed)
+    let blenderExecuted = false;
+    let blenderSucceeded = false;
+    let exportedAssets: AssetVerificationRecord[] = [];
+    const blenderScripts = allFiles.filter((f) => f.category === 'blender_py');
+    const exportsDir = path.join(record.rootPath, 'Assets', 'Exports');
+    if (toolchain.blenderFound && toolchain.blenderPath && blenderScripts.length > 0) {
+      blenderExecuted = true;
+      let okAll = true;
+      for (const bScript of blenderScripts) {
+        const scriptAbs = path.join(record.rootPath, bScript.relativePath);
+        log(`Running Blender script: ${bScript.relativePath}`);
+        const res = await this.buildManager.runBlenderScript(toolchain.blenderPath, scriptAbs, exportsDir);
+        if (!res.success) {
+          okAll = false;
+          log(`Blender script failed (${bScript.relativePath}): ${res.output.slice(0, 300)}`);
+        }
+      }
+      exportedAssets = this.buildManager.verifyExportedAssets(record.rootPath, 'Assets/Exports');
+      blenderSucceeded = okAll && exportedAssets.some((a) => a.nonEmpty);
+      updatePhase(
+        'ASSETS',
+        blenderSucceeded ? 'completed' : 'failed',
+        `Blender ran ${blenderScripts.length} script(s); verified ${exportedAssets.filter((a) => a.nonEmpty).length} non-empty FBX file(s)`,
+      );
+    } else {
+      updatePhase(
+        'ASSETS',
+        'warning',
+        'Blender not installed on this host — procedural bpy scripts saved in Assets/BlenderScripts/',
+      );
+    }
+
+    // Unload active local Ollama model before heavy UE5 compilation / Editor steps
+    const ollamaStatus = await this.modelManager.checkStatus();
+    if (ollamaStatus.activeLoadedModel) {
+      log(`Unloading active Ollama model (${ollamaStatus.activeLoadedModel}) before UE5 steps`);
+      await this.modelManager.unloadModel(ollamaStatus.activeLoadedModel);
+    }
+
+    // PHASE 7 — BUILD (real UnrealBuildTool if installed)
+    let ubtExecuted = false;
     let compileSucceeded = false;
+    const uprojectPath = path.join(record.rootPath, `${spec.projectName}.uproject`);
     if (toolchain.unrealEngineFound) {
-      const uprojectPath = path.join(record.rootPath, `${spec.projectName}.uproject`);
+      log(`Running UnrealBuildTool for ${spec.projectName}Editor...`);
       const buildRes = await this.buildManager.runUnrealBuild(
         uprojectPath,
         spec.projectName,
         toolchain,
       );
+      ubtExecuted = buildRes.executed;
       compileSucceeded = buildRes.success;
       updateStep(
         9,
         buildRes.success ? 'completed' : 'failed',
-        buildRes.success ? 'UnrealBuildTool Win64/Editor succeeded' : 'UnrealBuildTool returned errors',
+        buildRes.success ? `UnrealBuildTool succeeded (UE ${toolchain.unrealVersion ?? '5.x'})` : 'UnrealBuildTool returned errors',
       );
-
+      updatePhase(
+        'BUILD',
+        buildRes.success ? 'completed' : 'failed',
+        buildRes.success ? 'UnrealBuildTool Win64/Editor succeeded' : `UBT failed (${buildRes.parsedErrors.length} parsed error(s))`,
+      );
+      if (!buildRes.success) {
+        log(`UBT error output: ${buildRes.output.slice(0, 400)}`);
+      }
       qaReport = this.autoQA.runVerification(spec, allFiles, {
         unrealEngineDetected: true,
         compileCheckExecuted: buildRes.executed,
@@ -594,41 +696,93 @@ export class ApplicationCore {
         repairedErrors: qaReport.repairedErrors,
         assetLimitations: assetResult.limitations,
       });
-
-      updateStep(
-        12,
-        buildRes.success ? 'completed' : 'warning',
-        buildRes.success ? 'Re-verification after native build passed' : 'Native build errors recorded',
-      );
-      updateStep(
-        13,
-        buildRes.success ? 'completed' : 'warning',
-        buildRes.success ? 'UE5 project ready to launch via UnrealEditor' : 'Launch paused until build succeeds',
-      );
-
-      record = this.projectManager.saveGeneratedProject(
-        spec,
-        plan,
-        allFiles,
-        qaReport,
-        this.logger.formatAsText(spec.projectSlug),
-        backups,
-      );
     } else {
-      updateStep(
-        9,
-        'warning',
-        'UnrealBuildTool not installed on this host — native build runs on Windows with UE5',
-      );
+      updateStep(9, 'warning', 'UnrealBuildTool not installed on this host — native build runs on Windows with UE5');
+      updatePhase('BUILD', 'warning', 'Unreal Engine 5 not installed on this host (BLOCKED)');
       updateStep(12, 'skipped', 'Awaiting Windows UE5 host for native rebuild');
       updateStep(13, 'warning', 'Project ready to open in Unreal Engine 5 on Windows');
     }
 
-    // Step 14, 15, 16, 17
+    // PHASE 5 — IMPORT & LEVEL SETUP (real UE5 Editor Python if UE5 & PythonScriptPlugin present)
+    let ueImportExecuted = false;
+    let ueImportSucceeded = false;
+    let ueLevelExecuted = false;
+    let ueLevelSucceeded = false;
+    if (toolchain.unrealEngineFound && toolchain.unrealEditorCmdPath && toolchain.hasPythonPlugin && compileSucceeded) {
+      const importScript = path.join(record.rootPath, 'Content', 'Python', 'import_blender_assets.py');
+      const worldScript = path.join(record.rootPath, 'Content', 'Python', 'setup_world.py');
+      const verifyScript = path.join(record.rootPath, 'Content', 'Python', 'verify_level.py');
+
+      log('Executing UE5 Python FBX importer...');
+      const impRes = await this.buildManager.runUe5PythonScript(uprojectPath, importScript, toolchain);
+      ueImportExecuted = impRes.executed;
+      ueImportSucceeded = impRes.success;
+      exportedAssets = this.buildManager.verifyExportedAssets(record.rootPath, 'Assets/Exports');
+
+      log('Executing UE5 Python level generator...');
+      const lvlRes = await this.buildManager.runUe5PythonScript(uprojectPath, worldScript, toolchain);
+      const verRes = await this.buildManager.runUe5PythonScript(uprojectPath, verifyScript, toolchain);
+      ueLevelExecuted = lvlRes.executed;
+      ueLevelSucceeded = lvlRes.success && verRes.success;
+
+      updatePhase(
+        'IMPORT',
+        ueImportSucceeded && ueLevelSucceeded ? 'completed' : 'failed',
+        `Import=${ueImportSucceeded ? 'OK' : 'FAIL'}, MainWorld=${ueLevelSucceeded ? 'OK' : 'FAIL'}`,
+      );
+      updateStep(12, ueLevelSucceeded ? 'completed' : 'warning', `UE5 level assembly: ${ueLevelSucceeded ? 'OK' : 'check logs'}`);
+      updateStep(13, ueLevelSucceeded ? 'completed' : 'warning', ueLevelSucceeded ? 'MainWorld verified and ready to launch' : 'Level verification reported issues');
+    } else if (toolchain.unrealEngineFound && !toolchain.hasPythonPlugin) {
+      updatePhase('IMPORT', 'warning', 'PythonScriptPlugin missing in detected UE5 installation');
+    } else {
+      updatePhase('IMPORT', 'warning', 'Awaiting Windows UE5 host with PythonScriptPlugin to execute import & MainWorld scripts');
+    }
+
+    // PHASE 9 — TEST (real UE5 AFunctionalTest if compiled + honest 16-test acceptance report)
+    let ueTestsExecuted = false;
+    let ueTestsSucceeded = false;
+    if (compileSucceeded && toolchain.unrealEditorCmdPath) {
+      log('Running UE5 Automation Tests...');
+      const testRes = await this.buildManager.runUe5AutomationTests(uprojectPath, spec.projectName, toolchain);
+      ueTestsExecuted = testRes.executed;
+      ueTestsSucceeded = testRes.success;
+    }
+
+    const acceptanceReport = buildAcceptanceTestReport({
+      spec,
+      files: allFiles,
+      parity,
+      qaReport,
+      osPlatform: hw.osPlatform,
+      ollamaRunning: ollamaStatus.running,
+      blenderDetected: toolchain.blenderFound,
+      blenderExecuted,
+      blenderSucceeded,
+      exportedAssets,
+      unrealEngineDetected: toolchain.unrealEngineFound,
+      unrealVersion: toolchain.unrealVersion,
+      ueImportExecuted,
+      ueImportSucceeded,
+      ueLevelScriptExecuted: ueLevelExecuted,
+      ueLevelScriptSucceeded: ueLevelSucceeded,
+      ubtExecuted,
+      ubtSucceeded: compileSucceeded,
+      ueTestsExecuted,
+      ueTestsSucceeded,
+      repairAttempted,
+      repairResolved,
+      rebuildExecuted: false,
+      rebuildSucceeded: false,
+      packageRequested: false,
+      packageExecuted: false,
+      packageSucceeded: false,
+      packagedOutputVerified: false,
+    });
+
     updateStep(
       14,
       qaReport.overallPassed ? 'completed' : 'failed',
-      `Static/UHT checks: ${qaReport.passedChecks.length} passed, ${qaReport.failedChecks.length} failed`,
+      `Static/UHT: ${qaReport.passedChecks.length} passed, ${qaReport.failedChecks.length} failed · Acceptance: ${acceptanceReport.summary.passed} PASS / ${acceptanceReport.summary.blocked} BLOCKED / ${acceptanceReport.summary.notRun} NOT_RUN`,
     );
     updateStep(
       15,
@@ -648,8 +802,30 @@ export class ApplicationCore {
       17,
       qaReport.overallPassed ? 'completed' : 'warning',
       compileSucceeded
-        ? 'Packaged & ready for Windows launch'
+        ? 'Compiled & ready for Windows packaging'
         : 'Complete UE5 source project saved and ready to export (.zip) for Windows build',
+    );
+
+    updatePhase(
+      'TEST',
+      acceptanceReport.summary.failed > 0 ? 'failed' : qaReport.overallPassed ? 'completed' : 'warning',
+      `${acceptanceReport.summary.passed} PASS · ${acceptanceReport.summary.failed} FAIL · ${acceptanceReport.summary.blocked} BLOCKED · ${acceptanceReport.summary.notRun} NOT_RUN`,
+    );
+    updatePhase(
+      'PACKAGE',
+      compileSucceeded ? 'completed' : 'warning',
+      compileSucceeded
+        ? 'Ready for explicit RunUAT BuildCookRun Win64 export'
+        : 'Source project archive ready (.zip); Win64 EXE requires Windows UE5 host',
+    );
+
+    record = this.projectManager.saveGeneratedProject(
+      spec,
+      plan,
+      allFiles,
+      qaReport,
+      executionLogs.join('\n'),
+      backups,
     );
 
     const trace: AutonomousBuildTrace = {
@@ -657,23 +833,26 @@ export class ApplicationCore {
       startedAt,
       completedAt: new Date().toISOString(),
       steps,
+      phases,
       requirementParity: parity,
-      readyForWin64Play: compileSucceeded && qaReport.overallPassed,
+      readyForWin64Play: compileSucceeded && qaReport.overallPassed && ueLevelSucceeded,
+      createdAssets: exportedAssets,
+      executionLogs,
+      acceptanceReport,
       finalSummary:
-        compileSucceeded && qaReport.overallPassed
+        compileSucceeded && qaReport.overallPassed && ueLevelSucceeded
           ? {
-              ar: 'تم بناء المشروع والتحقق منه بنجاح وهو جاهز للتشغيل على Windows.',
-              en: 'Project built and verified natively for Windows playback.',
+              ar: 'تم إنشاء المشروع وبناؤه وتشغيل سكربتات UE5 واختباراته بنجاح.',
+              en: 'Project generated, built, imported, and verified natively inside Unreal Engine 5.',
             }
           : {
-              ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل واجتياز فحوص البنية وC++ بنجاح، وهو جاهز للتصدير والبناء النهائي على جهاز Windows مثبّت عليه UE5.',
-              en: 'Complete Unreal Engine 5 project generated and structurally verified. Ready to export (.zip) and compile natively on Windows with UE5.',
+              ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل وحفظ تقرير القبول الصادق (PASS/BLOCKED/NOT_RUN). المراحل التي تتطلب UE5 أو Blender على Windows موثّقة بوضوح.',
+              en: 'Complete Unreal Engine 5 project generated with honest acceptance report (PASS/BLOCKED/NOT_RUN). Stages requiring Windows UE5/Blender are clearly marked.',
             },
     };
 
-    // Save resumable pipeline trace inside the project directory
-    const tracePath = path.join(record.rootPath, 'pipeline_state.json');
-    fs.writeFileSync(tracePath, JSON.stringify(trace, null, 2), 'utf8');
+    fs.writeFileSync(path.join(record.rootPath, 'pipeline_state.json'), JSON.stringify(trace, null, 2), 'utf8');
+    fs.writeFileSync(path.join(record.rootPath, 'acceptance_report.json'), JSON.stringify(acceptanceReport, null, 2), 'utf8');
 
     return {
       needsClarification: false,

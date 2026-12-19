@@ -1,3 +1,4 @@
+import { buildAcceptanceTestReport } from './acceptanceTest';
 import { selectOptimalModelsForHardware, AIModelManager } from './aiModelManager';
 import { AssetPipeline } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
@@ -6,13 +7,17 @@ import { ErrorRepairEngine } from './errorRepairEngine';
 import { GamePlanningEngine } from './planningEngine';
 import { PromptUnderstandingEngine, type PromptClarificationAnswers } from './promptEngine';
 import type {
+  AssetVerificationRecord,
   AutonomousBuildTrace,
   ClarificationQuestion,
+  ExecutionPhaseKey,
+  ExecutionPhaseRecord,
   GameProjectRecord,
   HardwareProfile,
   InstallerStageResult,
   InstallStateRecord,
   PipelineStepRecord,
+  PipelineStepStatus,
 } from './types';
 import { UnrealProjectGenerator } from './unrealGenerator';
 
@@ -63,6 +68,7 @@ interface RustUnrealInstall {
   editor_path: string | null;
   editor_cmd_path: string | null;
   run_uat_path: string | null;
+  has_python_plugin: boolean;
   is_complete: boolean;
 }
 
@@ -96,6 +102,40 @@ interface RustCommandOutput {
   stderr: string;
 }
 
+interface RustExportedAssetInfo {
+  file_name: string;
+  relative_path: string;
+  size_bytes: number;
+  non_empty: boolean;
+  imported_into_ue5: boolean;
+}
+
+export interface SystemCompatibilitySummary {
+  osLabel: string;
+  isWindows: boolean;
+  cpuLabel: string;
+  totalRamGb: number;
+  vramGb: number;
+  gpuName: string;
+  profileLabel: string;
+  economyRecommended: boolean;
+  ue5Found: boolean;
+  ue5Version: string | null;
+  hasPythonPlugin: boolean;
+  blenderFound: boolean;
+  blenderVersion: string | null;
+  ollamaRunning: boolean;
+  cppCompilerFound: boolean;
+}
+
+export interface GenerationProgressUpdate {
+  phases: ExecutionPhaseRecord[];
+  logs: string[];
+  assets: AssetVerificationRecord[];
+  percent: number;
+  currentPhaseKey: ExecutionPhaseKey | null;
+}
+
 const STAGE_DEFS: Array<{ id: number; key: string; ar: string; en: string; sizeGb?: number }> = [
   { id: 1, key: 'os_check', ar: 'فحص نظام Windows', en: 'Verify Windows OS' },
   { id: 2, key: 'cpu_check', ar: 'اكتشاف المعالج', en: 'Detect CPU' },
@@ -119,6 +159,36 @@ const STAGE_DEFS: Array<{ id: number; key: string; ar: string; en: string; sizeG
   { id: 20, key: 'readiness_check', ar: 'التحقق النهائي من الجاهزية', en: 'Final readiness verification' },
 ];
 
+export function create10ExecutionPhases(): ExecutionPhaseRecord[] {
+  const defs: Array<{ key: ExecutionPhaseKey; ar: string; en: string; fr: string }> = [
+    { key: 'ANALYZE', ar: 'تحليل الوصف والمتطلبات', en: 'Analyze prompt & requirements', fr: 'Analyser la demande' },
+    { key: 'PLAN', ar: 'بناء خطة التطوير ومخطط الاعتماديات', en: 'Plan systems & dependencies', fr: 'Planifier l’architecture' },
+    { key: 'PROJECT', ar: 'إنشاء مشروع Unreal Engine 5', en: 'Create Unreal Engine 5 project', fr: 'Créer le projet UE5' },
+    { key: 'ASSETS', ar: 'توليد الأصول 3D عبر Blender', en: 'Generate 3D assets via Blender', fr: 'Générer les assets 3D (Blender)' },
+    { key: 'IMPORT', ar: 'استيراد الأصول وبناء المستوى داخل UE5', en: 'Import assets & assemble UE5 level', fr: 'Importer et assembler le niveau UE5' },
+    { key: 'GAMEPLAY', ar: 'توليد وربط أنظمة اللعب C++', en: 'Wire C++ gameplay subsystems', fr: 'Connecter les systèmes C++' },
+    { key: 'BUILD', ar: 'البناء عبر UnrealBuildTool', en: 'Compile via UnrealBuildTool', fr: 'Compiler via UnrealBuildTool' },
+    { key: 'REPAIR', ar: 'الفحص والإصلاح التلقائي (AUTO FIX)', en: 'AutoQA & AUTO FIX repair', fr: 'AutoQA et réparation automatique' },
+    { key: 'TEST', ar: 'تشغيل الاختبارات وتقرير القبول', en: 'Run tests & acceptance report', fr: 'Tests et rapport d’acceptation' },
+    { key: 'PACKAGE', ar: 'تجهيز الحزمة والتصدير لـ Windows', en: 'Prepare archive & Win64 export', fr: 'Préparer l’archive et l’export Win64' },
+  ];
+  return defs.map((d, idx) => ({
+    index: idx + 1,
+    key: d.key,
+    title: { ar: d.ar, en: d.en, fr: d.fr },
+    status: 'pending',
+    detail: '',
+  }));
+}
+
+function calcPhasePercent(phases: ExecutionPhaseRecord[]): number {
+  if (phases.length === 0) return 0;
+  const done = phases.filter(
+    (p) => p.status === 'completed' || p.status === 'warning' || p.status === 'failed' || p.status === 'skipped',
+  ).length;
+  return Math.round((done / phases.length) * 100);
+}
+
 function createEmptyStages(): InstallerStageResult[] {
   const now = new Date().toISOString();
   return STAGE_DEFS.map((d) => ({
@@ -132,6 +202,91 @@ function createEmptyStages(): InstallerStageResult[] {
     canRetry: true,
     timestamp: now,
   }));
+}
+
+function mapHardwareProfile(hw: RustHardwareSnapshot): HardwareProfile {
+  return {
+    osPlatform: hw.is_windows ? 'win32' : hw.os_name.toLowerCase(),
+    osRelease: hw.os_version,
+    osArch: hw.os_arch,
+    isWindows: hw.is_windows,
+    cpuModel: hw.cpu_brand,
+    cpuCores: hw.cpu_cores,
+    totalRamGb: hw.total_ram_gb,
+    freeRamGb: hw.available_ram_gb,
+    gpuName: hw.gpu_info,
+    gpuVendor: hw.gpu_vendor,
+    vramGb: hw.vram_gb,
+    cudaSupported: hw.cuda_supported,
+    diskFreeGb: hw.disk_free_gb,
+    diskTotalGb: hw.disk_total_gb,
+    recommendedTier: hw.tier,
+    economyModeRecommended: hw.tier === 'economy',
+    detectedAt: new Date().toISOString(),
+  };
+}
+
+export async function getSystemCompatibilitySummary(): Promise<SystemCompatibilitySummary | null> {
+  try {
+    if (isTauriDesktop()) {
+      const hw = await tauriInvoke<RustHardwareSnapshot>('detect_windows_hardware');
+      const toolchain = await tauriInvoke<RustToolchainSnapshot>('detect_toolchain', { customUePath: null });
+      const ollama = await tauriInvoke<RustOllamaStatus>('check_ollama_status', { endpoint: null });
+      return {
+        osLabel: `${hw.os_name} ${hw.os_version} (${hw.os_arch})`,
+        isWindows: hw.is_windows,
+        cpuLabel: `${hw.cpu_brand} (${hw.cpu_cores} cores)`,
+        totalRamGb: hw.total_ram_gb,
+        vramGb: hw.vram_gb,
+        gpuName: hw.gpu_info,
+        profileLabel: hw.profile_label,
+        economyRecommended: hw.total_ram_gb <= 12 || hw.vram_gb < 6 || hw.tier === 'economy',
+        ue5Found: toolchain.unreal_found,
+        ue5Version: toolchain.preferred_unreal?.version ?? null,
+        hasPythonPlugin: Boolean(toolchain.preferred_unreal?.has_python_plugin),
+        blenderFound: toolchain.blender_found,
+        blenderVersion: toolchain.blender_version,
+        ollamaRunning: ollama.running,
+        cppCompilerFound: toolchain.cpp_compiler_found,
+      };
+    }
+
+    const res = await fetch('/api/system/snapshot');
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      hardware: HardwareProfile;
+      ollama: { running: boolean };
+      toolchain: {
+        unrealEngineFound: boolean;
+        unrealVersion?: string | null;
+        hasPythonPlugin?: boolean;
+        blenderFound: boolean;
+        blenderVersion?: string | null;
+        cppCompilerFound: boolean;
+      };
+      selectedModels: { profileLabel: string };
+    };
+    return {
+      osLabel: `${data.hardware.osPlatform} ${data.hardware.osRelease} (${data.hardware.osArch})`,
+      isWindows: data.hardware.isWindows,
+      cpuLabel: `${data.hardware.cpuModel} (${data.hardware.cpuCores} cores)`,
+      totalRamGb: data.hardware.totalRamGb,
+      vramGb: data.hardware.vramGb,
+      gpuName: data.hardware.gpuName,
+      profileLabel: data.selectedModels.profileLabel,
+      economyRecommended:
+        data.hardware.totalRamGb <= 12 || data.hardware.vramGb < 6 || data.hardware.economyModeRecommended,
+      ue5Found: data.toolchain.unrealEngineFound,
+      ue5Version: data.toolchain.unrealVersion ?? null,
+      hasPythonPlugin: Boolean(data.toolchain.hasPythonPlugin),
+      blenderFound: data.toolchain.blenderFound,
+      blenderVersion: data.toolchain.blenderVersion ?? null,
+      ollamaRunning: data.ollama.running,
+      cppCompilerFound: data.toolchain.cppCompilerFound,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function getPersistedInstallState(): Promise<InstallStateRecord | null> {
@@ -185,25 +340,7 @@ export async function runInstallerFlow(economyMode = false): Promise<InstallStat
 
   await tauriInvoke('get_studio_paths');
   const hw = await tauriInvoke<RustHardwareSnapshot>('detect_windows_hardware');
-  const hwProfile: HardwareProfile = {
-    osPlatform: hw.is_windows ? 'win32' : hw.os_name.toLowerCase(),
-    osRelease: hw.os_version,
-    osArch: hw.os_arch,
-    isWindows: hw.is_windows,
-    cpuModel: hw.cpu_brand,
-    cpuCores: hw.cpu_cores,
-    totalRamGb: hw.total_ram_gb,
-    freeRamGb: hw.available_ram_gb,
-    gpuName: hw.gpu_info,
-    gpuVendor: hw.gpu_vendor,
-    vramGb: hw.vram_gb,
-    cudaSupported: hw.cuda_supported,
-    diskFreeGb: hw.disk_free_gb,
-    diskTotalGb: hw.disk_total_gb,
-    recommendedTier: hw.tier,
-    economyModeRecommended: hw.tier === 'economy',
-    detectedAt: new Date().toISOString(),
-  };
+  const hwProfile = mapHardwareProfile(hw);
   const pair = selectOptimalModelsForHardware(hwProfile, economyMode);
 
   setStage(1, hw.is_windows ? 'completed' : 'warning', 100, `${hw.os_name} ${hw.os_version} (${hw.os_arch})`);
@@ -261,11 +398,18 @@ export async function runInstallerFlow(economyMode = false): Promise<InstallStat
   }
 
   const requiresLicenseApproval = !toolchain.unreal_found;
+  const pythonPluginSuffix = toolchain.preferred_unreal
+    ? toolchain.preferred_unreal.has_python_plugin
+      ? ' · PythonScriptPlugin OK'
+      : ' · PythonScriptPlugin MISSING'
+    : '';
   setStage(
     14,
     toolchain.unreal_found ? 'completed' : 'failed',
     toolchain.unreal_found ? 100 : 0,
-    toolchain.preferred_unreal ? `UE ${toolchain.preferred_unreal.version} at ${toolchain.preferred_unreal.root_path}` : 'Unreal Engine 5 not found',
+    toolchain.preferred_unreal
+      ? `UE ${toolchain.preferred_unreal.version} at ${toolchain.preferred_unreal.root_path}${pythonPluginSuffix}`
+      : 'Unreal Engine 5 not found',
     toolchain.unreal_found ? undefined : 'Install UE5 via the official Epic Games Launcher.',
   );
   setStage(
@@ -315,46 +459,110 @@ export interface GenerateProjectResponse {
 
 export async function generateGameProjectFlow(params: {
   prompt: string;
+  economyMode?: boolean;
   clarifications?: PromptClarificationAnswers;
+  onProgress?: (update: GenerationProgressUpdate) => void;
+  signal?: AbortSignal;
 }): Promise<GenerateProjectResponse> {
+  const { onProgress, signal } = params;
+
   if (!isTauriDesktop()) {
+    const phases = create10ExecutionPhases();
+    const initLogs = [`[${new Date().toISOString()}] Submitting request to local Express pipeline...`];
+    phases[0] = { ...phases[0], status: 'running', startedAt: new Date().toISOString() };
+    onProgress?.({ phases: [...phases], logs: [...initLogs], assets: [], percent: 0, currentPhaseKey: 'ANALYZE' });
+
     const res = await fetch('/api/projects/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      body: JSON.stringify({
+        prompt: params.prompt,
+        economyMode: Boolean(params.economyMode),
+        clarifications: params.clarifications,
+      }),
+      signal,
     });
     const data = (await res.json()) as GenerateProjectResponse;
     if (!res.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
+    if (data.trace?.phases) {
+      onProgress?.({
+        phases: data.trace.phases,
+        logs: data.trace.executionLogs ?? initLogs,
+        assets: data.trace.createdAssets ?? [],
+        percent: calcPhasePercent(data.trace.phases),
+        currentPhaseKey: null,
+      });
+    }
     return data;
   }
 
-  // Native Tauri Desktop pipeline (zero Node/Express dependency)
+  // Native Tauri Desktop 10-phase executable pipeline (zero Node/Express dependency)
   const startedAt = new Date().toISOString();
-  const hw = await tauriInvoke<RustHardwareSnapshot>('detect_windows_hardware');
-  const hwProfile: HardwareProfile = {
-    osPlatform: hw.is_windows ? 'win32' : hw.os_name.toLowerCase(),
-    osRelease: hw.os_version,
-    osArch: hw.os_arch,
-    isWindows: hw.is_windows,
-    cpuModel: hw.cpu_brand,
-    cpuCores: hw.cpu_cores,
-    totalRamGb: hw.total_ram_gb,
-    freeRamGb: hw.available_ram_gb,
-    gpuName: hw.gpu_info,
-    gpuVendor: hw.gpu_vendor,
-    vramGb: hw.vram_gb,
-    cudaSupported: hw.cuda_supported,
-    diskFreeGb: hw.disk_free_gb,
-    diskTotalGb: hw.disk_total_gb,
-    recommendedTier: hw.tier,
-    economyModeRecommended: hw.tier === 'economy',
-    detectedAt: new Date().toISOString(),
+  const phases = create10ExecutionPhases();
+  const logs: string[] = [];
+  let exportedAssets: AssetVerificationRecord[] = [];
+
+  const emitProgress = (currentPhaseKey: ExecutionPhaseKey | null) => {
+    onProgress?.({
+      phases: phases.map((p) => ({ ...p })),
+      logs: [...logs],
+      assets: [...exportedAssets],
+      percent: calcPhasePercent(phases),
+      currentPhaseKey,
+    });
   };
-  const pair = selectOptimalModelsForHardware(hwProfile, false);
+  const log = (msg: string) => {
+    logs.push(`[${new Date().toISOString()}] ${msg}`);
+    emitProgress(phases.find((p) => p.status === 'running')?.key ?? null);
+  };
+  const updatePhase = (key: ExecutionPhaseKey, status: PipelineStepStatus, detail: string) => {
+    const idx = phases.findIndex((p) => p.key === key);
+    if (idx < 0) return;
+    const now = new Date().toISOString();
+    phases[idx] = {
+      ...phases[idx],
+      status,
+      detail,
+      startedAt: phases[idx].startedAt ?? now,
+      finishedAt: status === 'running' || status === 'pending' ? undefined : now,
+    };
+    emitProgress(status === 'running' ? key : null);
+  };
+
+  const makeCancelledResult = (project?: GameProjectRecord, specSlug = 'cancelled'): GenerateProjectResponse => {
+    const now = new Date().toISOString();
+    log('Pipeline cancelled safely by user.');
+    return {
+      needsClarification: false,
+      project,
+      trace: {
+        projectSlug: project?.slug ?? specSlug,
+        startedAt,
+        completedAt: now,
+        steps: [],
+        phases,
+        requirementParity: [],
+        readyForWin64Play: false,
+        createdAssets: exportedAssets,
+        executionLogs: logs,
+        cancelled: true,
+        finalSummary: {
+          ar: 'تم إيقاف عملية الإنشاء بأمان قبل المرحلة التالية.',
+          en: 'Generation stopped safely before the next stage.',
+        },
+      },
+    };
+  };
+
+  updatePhase('ANALYZE', 'running', 'Inspecting hardware, toolchain, and prompt...');
+  const hw = await tauriInvoke<RustHardwareSnapshot>('detect_windows_hardware');
+  const hwProfile = mapHardwareProfile(hw);
+  const pair = selectOptimalModelsForHardware(hwProfile, Boolean(params.economyMode));
   const toolchain = await tauriInvoke<RustToolchainSnapshot>('detect_toolchain', { customUePath: null });
   const ollama = await tauriInvoke<RustOllamaStatus>('check_ollama_status', { endpoint: null });
+  log(`Host=${hw.os_name} RAM=${hw.total_ram_gb}GB Profile=${pair.profileLabel} UE5=${toolchain.preferred_unreal?.version ?? 'missing'} Blender=${toolchain.blender_found ? 'found' : 'missing'} Ollama=${ollama.running ? 'running' : 'offline'}`);
 
   const promptEngine = new PromptUnderstandingEngine();
   const analysis = await promptEngine.analyzePrompt(params.prompt, {
@@ -372,8 +580,34 @@ export async function generateGameProjectFlow(params: {
   }
 
   const parity = promptEngine.evaluateRequirementParity(spec);
-  const plan = new GamePlanningEngine().createExecutionPlan(spec, analysis.usedLocalModel ?? 'deterministic-multilingual-planner');
-  const baseFiles = new UnrealProjectGenerator().generateBaseProject(spec);
+  updatePhase(
+    'ANALYZE',
+    'completed',
+    `Lang=${spec.detectedLanguage} · ${spec.genre} · ${parity.filter((p) => p.covered).length}/${parity.length} covered`,
+  );
+  if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
+
+  // PHASE 2: PLAN
+  updatePhase('PLAN', 'running', 'Building execution plan & dependency map...');
+  const plan = new GamePlanningEngine().createExecutionPlan(
+    spec,
+    analysis.usedLocalModel ?? 'deterministic-multilingual-planner',
+  );
+  const plannedTaskCount = plan.phases.reduce((sum, p) => sum + p.tasks.length, 0);
+  updatePhase('PLAN', 'completed', `${plannedTaskCount} tasks planned across ${spec.requiredSubsystems.length} subsystems`);
+  if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
+
+  // PHASE 3: PROJECT
+  updatePhase('PROJECT', 'running', `Generating UE5 project (detected=${toolchain.preferred_unreal?.version ?? '5.4 fallback'})...`);
+  const baseFiles = new UnrealProjectGenerator().generateBaseProject(
+    spec,
+    toolchain.preferred_unreal?.version ?? null,
+  );
+  updatePhase('PROJECT', 'completed', `${baseFiles.length} UE5 base files generated (UE ${toolchain.preferred_unreal?.version ?? '5.4'})`);
+  if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
+
+  // PHASE 6: GAMEPLAY (prepared before disk write & build)
+  updatePhase('GAMEPLAY', 'running', 'Generating C++ subsystems and Blender scripts...');
   const codeResult = await new CodeGenerationEngine().generateSubsystemFiles(spec, {
     modelManager: ollama.running ? new AIModelManager(ollama.endpoint) : undefined,
     coderModelTag: pair.coder.ollamaTag,
@@ -381,17 +615,33 @@ export async function generateGameProjectFlow(params: {
   });
   const assetResult = new AssetPipeline().generateAssetScripts(spec);
   let allFiles = [...baseFiles, ...codeResult.files, ...assetResult.files];
+  updatePhase('GAMEPLAY', 'completed', `${codeResult.files.length} C++ files wired across ${spec.requiredSubsystems.length} subsystems`);
+  if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
 
+  // PHASE 8: Static AutoQA + AUTO FIX before persisting
+  updatePhase('REPAIR', 'running', 'Running AutoQA structural & UHT checks...');
   const qa = new AutoQAEngine();
   let qaReport = qa.runVerification(spec, allFiles, {
     unrealEngineDetected: toolchain.unreal_found,
     compileCheckExecuted: false,
     assetLimitations: assetResult.limitations,
   });
+  let repairAttempted = false;
+  let repairResolved = false;
   if (!qaReport.overallPassed) {
-    const repaired = new ErrorRepairEngine().repairProject(spec, allFiles, qaReport);
+    repairAttempted = true;
+    const repaired = new ErrorRepairEngine().repairProject(
+      spec,
+      allFiles,
+      qaReport,
+      codeResult.usedLocalModel ?? 'deterministic-repair-engine',
+    );
     allFiles = repaired.files;
     qaReport = repaired.report;
+    repairResolved = qaReport.overallPassed;
+    updatePhase('REPAIR', qaReport.overallPassed ? 'completed' : 'failed', `AUTO FIX ran ${repaired.attempts.length} patch(es)`);
+  } else {
+    updatePhase('REPAIR', 'skipped', 'Zero structural defects required repair');
   }
 
   const projectRoot = await tauriInvoke<string>('write_project_files', {
@@ -403,41 +653,270 @@ export async function generateGameProjectFlow(params: {
       { relative_path: 'qa/qa_report.json', content: JSON.stringify(qaReport, null, 2) },
     ],
   });
+  log(`Project written to ${projectRoot} (${allFiles.length} files).`);
+  if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
 
-  // Unload Ollama model before running UnrealBuildTool to preserve RAM/VRAM
+  // PHASE 4: ASSETS (real Blender headless execution if installed)
+  let blenderExecuted = false;
+  let blenderSucceeded = false;
+  const blenderScripts = allFiles.filter((f) => f.category === 'blender_py');
+  if (toolchain.blender_found && toolchain.blender_path && blenderScripts.length > 0) {
+    updatePhase('ASSETS', 'running', `Executing ${blenderScripts.length} Blender headless script(s)...`);
+    blenderExecuted = true;
+    let okAll = true;
+    for (const bScript of blenderScripts) {
+      if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
+      log(`Running Blender script: ${bScript.relativePath}`);
+      try {
+        const res = await tauriInvoke<RustCommandOutput>('run_blender_script', {
+          blenderPath: toolchain.blender_path,
+          projectRoot,
+          scriptRelPath: bScript.relativePath,
+          exportRelDir: 'Assets/Exports',
+        });
+        if (!res.success) {
+          okAll = false;
+          log(`Blender exited ${res.exit_code}: ${(res.stderr || res.stdout).slice(0, 300)}`);
+        }
+      } catch (err) {
+        okAll = false;
+        log(`Blender error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const rawAssets = await tauriInvoke<RustExportedAssetInfo[]>('verify_exported_assets', {
+      projectRoot,
+      relDir: 'Assets/Exports',
+    }).catch(() => [] as RustExportedAssetInfo[]);
+    exportedAssets = rawAssets.map((a) => ({
+      fileName: a.file_name,
+      relativePath: a.relative_path,
+      sizeBytes: a.size_bytes,
+      nonEmpty: a.non_empty,
+      importedIntoUe5: a.imported_into_ue5,
+    }));
+    blenderSucceeded = okAll && exportedAssets.some((a) => a.nonEmpty);
+    updatePhase(
+      'ASSETS',
+      blenderSucceeded ? 'completed' : 'failed',
+      `Blender ran ${blenderScripts.length} script(s); verified ${exportedAssets.filter((a) => a.nonEmpty).length} non-empty FBX file(s)`,
+    );
+  } else {
+    updatePhase(
+      'ASSETS',
+      'warning',
+      'Blender not installed on this host — procedural bpy scripts saved in Assets/BlenderScripts/',
+    );
+  }
+  if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
+
+  // Unload active Ollama model before heavy UE5 compilation
   if (ollama.active_loaded_model) {
+    log(`Unloading active Ollama model (${ollama.active_loaded_model}) before UE5 build`);
     await tauriInvoke('unload_ollama_model', { modelTag: ollama.active_loaded_model }).catch(() => undefined);
   }
 
+  // PHASE 7: BUILD (real UnrealBuildTool)
+  let ubtExecuted = false;
   let buildSucceeded = false;
-  let buildDetail = 'Unreal Engine 5 not installed — source project ready to compile once UE5 is installed.';
   if (toolchain.preferred_unreal?.ubt_path) {
-    const buildRes = await tauriInvoke<RustCommandOutput>('run_unreal_build', {
-      ubtPath: toolchain.preferred_unreal.ubt_path,
-      projectName: spec.projectName,
+    updatePhase('BUILD', 'running', `Compiling ${spec.projectName}Editor via UnrealBuildTool...`);
+    ubtExecuted = true;
+    try {
+      const buildRes = await tauriInvoke<RustCommandOutput>('run_unreal_build', {
+        ubtPath: toolchain.preferred_unreal.ubt_path,
+        projectName: spec.projectName,
+        projectRoot,
+      });
+      buildSucceeded = buildRes.success;
+      if (!buildRes.success) {
+        log(`UBT failed (exit ${buildRes.exit_code}): ${(buildRes.stderr || buildRes.stdout).slice(0, 400)}`);
+      }
+      updatePhase(
+        'BUILD',
+        buildSucceeded ? 'completed' : 'failed',
+        buildSucceeded
+          ? `UnrealBuildTool succeeded (UE ${toolchain.preferred_unreal.version})`
+          : `UnrealBuildTool exited with code ${buildRes.exit_code}`,
+      );
+    } catch (err) {
+      log(`UBT error: ${err instanceof Error ? err.message : String(err)}`);
+      updatePhase('BUILD', 'failed', err instanceof Error ? err.message : 'UBT execution error');
+    }
+  } else {
+    updatePhase('BUILD', 'warning', 'Unreal Engine 5 not installed on this host (BLOCKED)');
+  }
+  if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
+
+  // PHASE 5: IMPORT & LEVEL SETUP (requires compiled Editor binary + PythonScriptPlugin)
+  let ueImportExecuted = false;
+  let ueImportSucceeded = false;
+  let ueLevelExecuted = false;
+  let ueLevelSucceeded = false;
+  if (
+    buildSucceeded &&
+    toolchain.preferred_unreal?.editor_cmd_path &&
+    toolchain.preferred_unreal.has_python_plugin
+  ) {
+    updatePhase('IMPORT', 'running', 'Executing UE5 Python FBX importer & MainWorld generator...');
+    const uprojectName = `${spec.projectName}.uproject`;
+    const runUePy = async (relScript: string): Promise<boolean> => {
+      try {
+        log(`UE5 Python: ${relScript}`);
+        const res = await tauriInvoke<RustCommandOutput>('run_ue5_python_script', {
+          editorCmdPath: toolchain.preferred_unreal!.editor_cmd_path,
+          projectRoot,
+          uprojectName,
+          scriptRelPath: relScript,
+        });
+        if (!res.success) {
+          log(`UE5 Python failed (${relScript}): ${(res.stderr || res.stdout).slice(0, 350)}`);
+        }
+        return res.success;
+      } catch (err) {
+        log(`UE5 Python error (${relScript}): ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
+    };
+
+    ueImportExecuted = true;
+    ueImportSucceeded = await runUePy('Content/Python/import_blender_assets.py');
+    const rawAssets = await tauriInvoke<RustExportedAssetInfo[]>('verify_exported_assets', {
       projectRoot,
-    });
-    buildSucceeded = buildRes.success;
-    buildDetail = buildRes.success
-      ? `UnrealBuildTool succeeded (${toolchain.preferred_unreal.version})`
-      : `UnrealBuildTool exited with code ${buildRes.exit_code}`;
+      relDir: 'Assets/Exports',
+    }).catch(() => [] as RustExportedAssetInfo[]);
+    exportedAssets = rawAssets.map((a) => ({
+      fileName: a.file_name,
+      relativePath: a.relative_path,
+      sizeBytes: a.size_bytes,
+      nonEmpty: a.non_empty,
+      importedIntoUe5: a.imported_into_ue5,
+    }));
+
+    ueLevelExecuted = true;
+    const worldOk = await runUePy('Content/Python/setup_world.py');
+    const verifyOk = await runUePy('Content/Python/verify_level.py');
+    ueLevelSucceeded = worldOk && verifyOk;
+    updatePhase(
+      'IMPORT',
+      ueImportSucceeded && ueLevelSucceeded ? 'completed' : 'failed',
+      `Import=${ueImportSucceeded ? 'OK' : 'FAIL'}, MainWorld=${ueLevelSucceeded ? 'OK' : 'FAIL'}`,
+    );
+  } else if (toolchain.unreal_found && !toolchain.preferred_unreal?.has_python_plugin) {
+    updatePhase('IMPORT', 'warning', 'PythonScriptPlugin missing in detected UE5 installation');
+  } else {
+    updatePhase('IMPORT', 'warning', 'Awaiting compiled UE5 binary & PythonScriptPlugin to execute import & MainWorld scripts');
+  }
+  if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
+
+  // PHASE 9: TEST (UE5 Automation Tests + honest 16-test acceptance report)
+  let ueTestsExecuted = false;
+  let ueTestsSucceeded = false;
+  if (buildSucceeded && toolchain.preferred_unreal?.editor_cmd_path) {
+    updatePhase('TEST', 'running', 'Running UE5 Automation Tests...');
+    ueTestsExecuted = true;
+    try {
+      const testRes = await tauriInvoke<RustCommandOutput>('run_ue5_automation_tests', {
+        editorCmdPath: toolchain.preferred_unreal.editor_cmd_path,
+        projectRoot,
+        projectName: spec.projectName,
+      });
+      ueTestsSucceeded = testRes.success;
+      if (!testRes.success) {
+        log(`UE5 Automation tests failed: ${(testRes.stderr || testRes.stdout).slice(0, 350)}`);
+      }
+    } catch (err) {
+      log(`UE5 Automation test error: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
+  const acceptanceReport = buildAcceptanceTestReport({
+    spec,
+    files: allFiles,
+    parity,
+    qaReport,
+    osPlatform: hwProfile.osPlatform,
+    ollamaRunning: ollama.running,
+    blenderDetected: toolchain.blender_found,
+    blenderExecuted,
+    blenderSucceeded,
+    exportedAssets,
+    unrealEngineDetected: toolchain.unreal_found,
+    unrealVersion: toolchain.preferred_unreal?.version ?? null,
+    ueImportExecuted,
+    ueImportSucceeded,
+    ueLevelScriptExecuted: ueLevelExecuted,
+    ueLevelScriptSucceeded: ueLevelSucceeded,
+    ubtExecuted,
+    ubtSucceeded: buildSucceeded,
+    ueTestsExecuted,
+    ueTestsSucceeded,
+    repairAttempted,
+    repairResolved,
+    rebuildExecuted: false,
+    rebuildSucceeded: false,
+    packageRequested: false,
+    packageExecuted: false,
+    packageSucceeded: false,
+    packagedOutputVerified: false,
+  });
+  updatePhase(
+    'TEST',
+    acceptanceReport.summary.failed > 0 ? 'failed' : qaReport.overallPassed ? 'completed' : 'warning',
+    `${acceptanceReport.summary.passed} PASS · ${acceptanceReport.summary.failed} FAIL · ${acceptanceReport.summary.blocked} BLOCKED · ${acceptanceReport.summary.notRun} NOT_RUN`,
+  );
+
+  // PHASE 10: PACKAGE (.zip source archive)
+  updatePhase('PACKAGE', 'running', 'Creating native project archive (.zip)...');
   const nativeZipPath = await tauriInvoke<string>('create_project_zip_native', {
     projectSlug: spec.projectSlug,
     projectName: spec.projectName,
   }).catch(() => null);
+  updatePhase(
+    'PACKAGE',
+    nativeZipPath ? 'completed' : 'warning',
+    nativeZipPath ?? 'Saved project directory locally; Win64 EXE requires explicit RunUAT export',
+  );
 
   const now = new Date().toISOString();
-  const steps: PipelineStepRecord[] = [
-    { id: 1, key: 'analyze', title: { ar: 'تحليل البرومبت بالكامل', en: 'Analyze prompt' }, status: 'completed', detail: `Language: ${spec.detectedLanguage} · ${spec.genre}`, timestamp: now },
-    { id: 2, key: 'parity', title: { ar: 'التحقق من شمولية المتطلبات', en: 'Verify requirement parity' }, status: 'completed', detail: `${parity.filter((p) => p.covered).length}/${parity.length} covered`, timestamp: now },
-    { id: 3, key: 'generate', title: { ar: 'توليد مشروع UE5 وC++ وGDD/TDD', en: 'Generate UE5 project, C++, GDD/TDD' }, status: 'completed', detail: `${allFiles.length} files written to ${projectRoot}`, timestamp: now },
-    { id: 4, key: 'assets', title: { ar: 'إعداد سكربتات العالم ثلاثي الأبعاد وBlender', en: 'Prepare 3D world & Blender scripts' }, status: 'completed', detail: `${assetResult.files.length} scripts ready`, timestamp: now },
-    { id: 5, key: 'qa', title: { ar: 'الفحص والإصلاح التلقائي (AUTO FIX)', en: 'AutoQA & AUTO FIX' }, status: qaReport.overallPassed ? 'completed' : 'warning', detail: `${qaReport.passedChecks.length} passed / ${qaReport.failedChecks.length} failed`, timestamp: now },
-    { id: 6, key: 'build', title: { ar: 'البناء الأصلي عبر UnrealBuildTool', en: 'Native UnrealBuildTool build' }, status: buildSucceeded ? 'completed' : toolchain.unreal_found ? 'failed' : 'warning', detail: buildDetail, timestamp: now },
-    { id: 7, key: 'export', title: { ar: 'حفظ الأرشيف النهائي (.zip)', en: 'Create final archive (.zip)' }, status: nativeZipPath ? 'completed' : 'warning', detail: nativeZipPath ?? 'Saved project directory locally', timestamp: now },
-  ];
+  const steps: PipelineStepRecord[] = phases.map((p) => ({
+    id: p.index,
+    key: p.key.toLowerCase(),
+    title: { ar: p.title.ar, en: p.title.en },
+    status: p.status,
+    detail: p.detail,
+    timestamp: p.finishedAt ?? now,
+  }));
+
+  const trace: AutonomousBuildTrace = {
+    projectSlug: spec.projectSlug,
+    startedAt,
+    completedAt: now,
+    steps,
+    phases,
+    requirementParity: parity,
+    readyForWin64Play: buildSucceeded && qaReport.overallPassed && ueLevelSucceeded,
+    createdAssets: exportedAssets,
+    executionLogs: logs,
+    acceptanceReport,
+    finalSummary:
+      buildSucceeded && qaReport.overallPassed && ueLevelSucceeded
+        ? {
+            ar: 'تم إنشاء المشروع وبناؤه وتشغيل سكربتات UE5 واختباراته بنجاح.',
+            en: 'Unreal Engine 5 project generated, compiled, imported, and verified natively.',
+          }
+        : {
+            ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل وحفظ تقرير القبول الصادق (PASS/BLOCKED/NOT_RUN) مع ملف .zip جاهز.',
+            en: 'Complete Unreal Engine 5 project generated with honest acceptance report (PASS/BLOCKED/NOT_RUN).',
+          },
+  };
+
+  await tauriInvoke<string>('write_project_files', {
+    projectSlug: spec.projectSlug,
+    files: [
+      { relative_path: 'pipeline_state.json', content: JSON.stringify(trace, null, 2) },
+      { relative_path: 'acceptance_report.json', content: JSON.stringify(acceptanceReport, null, 2) },
+    ],
+  }).catch(() => undefined);
 
   const record: GameProjectRecord = {
     id: `${spec.projectSlug}-${Date.now()}`,
@@ -459,24 +938,7 @@ export async function generateGameProjectFlow(params: {
     needsClarification: false,
     project: record,
     nativeZipPath,
-    trace: {
-      projectSlug: spec.projectSlug,
-      startedAt,
-      completedAt: now,
-      steps,
-      requirementParity: parity,
-      readyForWin64Play: buildSucceeded && qaReport.overallPassed,
-      finalSummary:
-        buildSucceeded && qaReport.overallPassed
-          ? {
-              ar: 'تم إنشاء وبناء مشروع Unreal Engine 5 بنجاح محلياً.',
-              en: 'Unreal Engine 5 project generated and compiled locally.',
-            }
-          : {
-              ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل وحفظه على جهازك مع ملف .zip جاهز للتشغيل والبناء.',
-              en: 'Complete Unreal Engine 5 project generated and saved locally.',
-            },
-    },
+    trace,
   };
 }
 

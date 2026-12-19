@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,7 +7,12 @@ import {
   RefreshCw,
   XCircle,
 } from 'lucide-react';
-import { isTauriDesktop, runInstallerFlow } from '../core/runtimeClient';
+import {
+  getSystemCompatibilitySummary,
+  isTauriDesktop,
+  runInstallerFlow,
+  type SystemCompatibilitySummary,
+} from '../core/runtimeClient';
 import type { InstallStateRecord } from '../core/types';
 
 interface InstallerScreenProps {
@@ -21,7 +26,14 @@ export function InstallerScreen({
 }: InstallerScreenProps) {
   const [running, setRunning] = useState(false);
   const [state, setState] = useState<InstallStateRecord | null>(initialState);
+  const [compat, setCompat] = useState<SystemCompatibilitySummary | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (state) {
+      getSystemCompatibilitySummary().then(setCompat).catch(() => undefined);
+    }
+  }, [state]);
 
   const handleInstall = async () => {
     setRunning(true);
@@ -31,7 +43,6 @@ export function InstallerScreen({
       setState(next);
 
       if (next.allCriticalReady) {
-        // Automatic transition once all required components are genuinely verified
         setTimeout(() => {
           onAutoEnterStudio(next);
         }, 600);
@@ -124,6 +135,44 @@ export function InstallerScreen({
 
         {state && !running && (
           <div className="space-y-4">
+            {compat && (
+              <div className="border border-[#1E293B] bg-[#0F1520] rounded-xl p-4 space-y-3" data-testid="compat-summary">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs" dir="ltr">
+                  <div>
+                    <div className="text-[#64748B] font-mono">RAM / VRAM</div>
+                    <div className="text-white font-mono tabular-nums">
+                      {compat.totalRamGb} GB / {compat.vramGb} GB
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#64748B] font-mono">PROFILE</div>
+                    <div className="text-white font-mono">{compat.profileLabel}</div>
+                  </div>
+                  <div>
+                    <div className="text-[#64748B] font-mono">UE5 / BLENDER</div>
+                    <div className="text-white font-mono">
+                      {compat.ue5Found ? `UE ${compat.ue5Version ?? '5.x'}` : 'MISSING'} ·{' '}
+                      {compat.blenderFound ? 'OK' : 'MISSING'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#64748B] font-mono">
+                      OLLAMA / {compat.isWindows ? 'MSVC' : 'C++ (G++)'}
+                    </div>
+                    <div className="text-white font-mono">
+                      {compat.ollamaRunning ? 'ONLINE' : 'OFFLINE'} ·{' '}
+                      {compat.cppCompilerFound ? 'OK' : 'MISSING'}
+                    </div>
+                  </div>
+                </div>
+                {compat.economyRecommended && (
+                  <p className="text-xs text-[#FDE68A] border-t border-[#1E293B] pt-2.5">
+                    يُنصح بتفعيل الوضع الاقتصادي (نماذج 3B) لأن ذاكرة RAM/VRAM محدودة على هذا الجهاز.
+                  </p>
+                )}
+              </div>
+            )}
+
             {state.licenseNotice && (
               <div className="border border-[#D97706]/35 bg-[#D97706]/10 rounded-xl p-4 flex items-start gap-3 text-sm text-[#FDE68A]">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#F59E0B]" />
@@ -131,7 +180,7 @@ export function InstallerScreen({
               </div>
             )}
 
-            <div className="border border-[#1E293B] bg-[#0F1520] rounded-xl divide-y divide-[#1E293B] max-h-[420px] overflow-y-auto">
+            <div className="border border-[#1E293B] bg-[#0F1520] rounded-xl divide-y divide-[#1E293B] max-h-[380px] overflow-y-auto">
               {state.stages.map((stage) => (
                 <div
                   key={stage.id}

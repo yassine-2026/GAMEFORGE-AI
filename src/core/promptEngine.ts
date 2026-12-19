@@ -252,6 +252,9 @@ export class PromptUnderstandingEngine {
     const hasRocks = hasAny(prompt, [/صخور/i, /صخر/i, /rock/i, /stone/i, /roche/i, /جبال/i, /mountain/i]);
     const hasInteriors = hasAny(prompt, [/مبان/i, /داخل/i, /غرف/i, /interior/i, /building/i, /house/i, /bâtiment/i, /مدينة/i, /city/i]);
     const hasWeather = hasAny(prompt, [/طقس/i, /مطر/i, /ضباب/i, /ثلج/i, /weather/i, /rain/i, /fog/i, /snow/i, /météo/i]);
+    const hasTraffic = hasAny(prompt, [/مرور/i, /traffic/i, /circulation/i, /حركة\s*سير/i]);
+    const hasRoads = hasAny(prompt, [/طرق/i, /شوارع/i, /شارع/i, /roads?/i, /streets?/i, /routes?/i, /rues?/i]);
+    const asksMultiplayer = hasAny(prompt, [/متعدد\s*اللاعبين/i, /أونلاين/i, /جماعي/i, /multiplayer/i, /multijoueur/i, /online\s*co-?op/i]);
 
     // Perspective detection & conflict check
     const asksFirstPerson = hasAny(prompt, [/منظور\s*(الشخص\s*)?الأول/i, /first[\s-]*person/i, /\bfps\b/i]);
@@ -376,7 +379,8 @@ export class PromptUnderstandingEngine {
     }
 
     const envFeatures: string[] = [
-      ...(hasCity ? ['RoadGrid', 'CityBlocks', 'TrafficLanes', 'StreetLights'] : ['PlayableTerrain']),
+      ...(hasCity || hasRoads ? ['RoadGrid', 'CityBlocks', 'StreetLights'] : ['PlayableTerrain']),
+      ...(hasTraffic ? ['TrafficLanes', 'CivilianTrafficWaypoints'] : []),
       ...(hasMountains ? ['ProceduralMountains', 'TerrainHeightfield'] : []),
       ...(hasWater ? ['WaterPlane'] : []),
       ...(hasVegetation ? ['ProceduralTrees', 'VegetationScatter'] : []),
@@ -384,6 +388,7 @@ export class PromptUnderstandingEngine {
       ...(hasInteriors ? ['InteriorBlockouts'] : []),
       ...(hasWeather ? ['WeatherAtmosphereFog'] : []),
       ...(hasDayNight ? ['DirectionalSunCycle', 'SkyAtmosphere', 'DynamicNightLighting'] : []),
+      ...(asksMultiplayer ? ['MultiplayerRequested_NotYetImplemented'] : []),
     ];
 
     const environments: GameEnvironmentSpec[] = [
@@ -559,13 +564,28 @@ export class PromptUnderstandingEngine {
    */
   evaluateRequirementParity(spec: GameSpecification): RequirementParityItem[] {
     const subs = new Set(spec.requiredSubsystems);
+    const envFeatures = new Set(spec.environments.flatMap((e) => e.features));
     return spec.originalRequirements.map((req) => {
       const mappedTo: string[] = [];
-      if (/مدينة|city|ville|عالم|open\s*world|monde/i.test(req)) {
+      let unimplemented = false;
+
+      if (/متعدد\s*اللاعبين|أونلاين|جماعي|multiplayer|multijoueur/i.test(req)) {
+        unimplemented = true;
+      }
+      if (/مدينة|city|ville|عالم|open\s*world|monde|طرق|شوارع|roads?|streets?|routes?/i.test(req)) {
         mappedTo.push(...spec.environments.map((e) => e.name));
       }
-      if (/سيار|مركب|vehicle|car|voiture/i.test(req) && subs.has('Vehicle')) {
+      if (/مرور|traffic|circulation/i.test(req) && envFeatures.has('TrafficLanes')) {
+        mappedTo.push('TrafficLanes');
+      }
+      if (/سيار|مركب|vehicle|car|voiture|قيادة|driv/i.test(req) && subs.has('Vehicle')) {
         mappedTo.push('Vehicle');
+      }
+      if (/مشي|حركة|walk|movement|تحكم/i.test(req) && subs.has('Movement')) {
+        mappedTo.push('Movement');
+      }
+      if (/تفاعل|interact|دخول|خروج|نزول|حوار|dialogue/i.test(req) && subs.has('Interaction')) {
+        mappedTo.push('Interaction');
       }
       if (/شرط|police|مطاردة|poursuite/i.test(req) && subs.has('PoliceSystem')) {
         mappedTo.push('PoliceSystem');
@@ -577,7 +597,7 @@ export class PromptUnderstandingEngine {
       if (/مهم|mission|quest|quête/i.test(req) && subs.has('Mission')) {
         mappedTo.push('Mission');
       }
-      if (/ليل|نهار|day|night|jour|nuit/i.test(req) && subs.has('DayNightCycle')) {
+      if (/ليل|نهار|day|night|jour|nuit|طقس|weather|météo|مطر|ضباب/i.test(req) && subs.has('DayNightCycle')) {
         mappedTo.push('DayNightCycle');
       }
       if (/قتال|combat|سلاح|weapon|arme|fight/i.test(req) && subs.has('Combat')) {
@@ -589,8 +609,22 @@ export class PromptUnderstandingEngine {
       if (/مخزون|حقيبة|inventory|inventaire/i.test(req) && subs.has('Inventory')) {
         mappedTo.push('Inventory');
       }
-      if (/واقعي|realistic|réaliste|رسوميات|graphics|graphism/i.test(req)) {
+      if (/واجهة|ui|hud/i.test(req) && subs.has('UI')) {
+        mappedTo.push('UI');
+      }
+      if (/صوت|audio|sound/i.test(req) && subs.has('Audio')) {
+        mappedTo.push('Audio');
+      }
+      if (/واقعي|realistic|réaliste|رسوميات|graphics|graphism|أداء|performance/i.test(req)) {
         mappedTo.push(`VisualStyle:${spec.visualStyle}`);
+      }
+
+      if (unimplemented) {
+        return {
+          requirement: req,
+          mappedTo: ['Multiplayer (not implemented in current local template)'],
+          covered: false,
+        };
       }
       if (mappedTo.length === 0) {
         mappedTo.push('CoreSpecification');

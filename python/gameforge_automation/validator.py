@@ -197,8 +197,8 @@ def validate_tauri_rust_commands(src_dir: Path, runtime_client_path: Path) -> Li
     if len(cmd_defs) != len(set(cmd_defs)):
         dupes = sorted({name for name in cmd_defs if cmd_defs.count(name) > 1})
         errors.append(f"Duplicate #[tauri::command] definitions in commands.rs: {dupes}")
-    if len(cmd_defs) != 19:
-        errors.append(f"Expected 19 Tauri commands in commands.rs, found {len(cmd_defs)}: {cmd_defs}")
+    if len(cmd_defs) != 21:
+        errors.append(f"Expected 21 Tauri commands in commands.rs, found {len(cmd_defs)}: {cmd_defs}")
 
     # Guard 5: tauri::generate_handler![...] matches commands.rs 1:1 with qualified paths
     handler_match = re.search(r"tauri::generate_handler!\s*\[(.*?)\]", lib_text, re.DOTALL)

@@ -2,21 +2,43 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { QAErrorItem } from './types';
+import type { AssetVerificationRecord, QAErrorItem } from './types';
 
 const execFileAsync = promisify(execFile);
 
 export interface DetectedToolchain {
   unrealEngineFound: boolean;
   unrealEnginePath: string | null;
+  unrealVersion: string | null;
   unrealBuildToolPath: string | null;
   unrealEditorCmdPath: string | null;
   runUatPath: string | null;
+  hasPythonPlugin: boolean;
   blenderFound: boolean;
   blenderPath: string | null;
   blenderVersion: string | null;
   cppCompilerFound: boolean;
   cppCompilerDetail: string;
+}
+
+function readUnrealVersion(ueRoot: string): string | null {
+  try {
+    const verFile = path.join(ueRoot, 'Engine', 'Build', 'Build.version');
+    if (fs.existsSync(verFile)) {
+      const parsed = JSON.parse(fs.readFileSync(verFile, 'utf8')) as {
+        MajorVersion?: number;
+        MinorVersion?: number;
+        PatchVersion?: number;
+      };
+      if (typeof parsed.MajorVersion === 'number' && typeof parsed.MinorVersion === 'number') {
+        return `${parsed.MajorVersion}.${parsed.MinorVersion}${typeof parsed.PatchVersion === 'number' ? `.${parsed.PatchVersion}` : ''}`;
+      }
+    }
+  } catch {
+    // Fall back to folder name regex below
+  }
+  const match = ueRoot.match(/UE_(\d+\.\d+)/i);
+  return match ? match[1] : null;
 }
 
 export class BuildManager {
@@ -33,21 +55,26 @@ export class BuildManager {
     ].filter((p): p is string => Boolean(p && p.trim()));
 
     let foundUeRoot: string | null = null;
+    let foundUeVersion: string | null = null;
     let foundUbt: string | null = null;
     let foundEditorCmd: string | null = null;
     let foundRunUat: string | null = null;
+    let hasPythonPlugin = false;
 
     for (const candidate of ueCandidates) {
       const ubtWin = path.join(candidate, 'Engine', 'Binaries', 'DotNET', 'UnrealBuildTool', 'UnrealBuildTool.exe');
       const ubtLin = path.join(candidate, 'Engine', 'Build', 'BatchFiles', 'Linux', 'Build.sh');
       const editorWin = path.join(candidate, 'Engine', 'Binaries', 'Win64', 'UnrealEditor-Cmd.exe');
       const uatWin = path.join(candidate, 'Engine', 'Build', 'BatchFiles', 'RunUAT.bat');
+      const pyPlugin = path.join(candidate, 'Engine', 'Plugins', 'Experimental', 'PythonScriptPlugin', 'PythonScriptPlugin.uplugin');
 
       if (fs.existsSync(ubtWin) || fs.existsSync(ubtLin)) {
         foundUeRoot = candidate;
+        foundUeVersion = readUnrealVersion(candidate);
         foundUbt = fs.existsSync(ubtWin) ? ubtWin : ubtLin;
         foundEditorCmd = fs.existsSync(editorWin) ? editorWin : null;
         foundRunUat = fs.existsSync(uatWin) ? uatWin : null;
+        hasPythonPlugin = fs.existsSync(pyPlugin);
         break;
       }
     }
@@ -108,15 +135,173 @@ export class BuildManager {
     return {
       unrealEngineFound: Boolean(foundUeRoot),
       unrealEnginePath: foundUeRoot,
+      unrealVersion: foundUeVersion,
       unrealBuildToolPath: foundUbt,
       unrealEditorCmdPath: foundEditorCmd,
       runUatPath: foundRunUat,
+      hasPythonPlugin,
       blenderFound,
       blenderPath,
       blenderVersion,
       cppCompilerFound,
       cppCompilerDetail,
     };
+  }
+
+  async runBlenderScript(
+    blenderPath: string | null,
+    scriptPath: string,
+    exportDir: string,
+  ): Promise<{ executed: boolean; success: boolean; output: string }> {
+    if (!blenderPath || !fs.existsSync(scriptPath)) {
+      return {
+        executed: false,
+        success: false,
+        output: !blenderPath
+          ? 'Blender binary not detected on current host.'
+          : `Blender script not found: ${scriptPath}`,
+      };
+    }
+    fs.mkdirSync(exportDir, { recursive: true });
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        blenderPath,
+        ['--background', '--python', scriptPath, '--', '--out', exportDir],
+        { timeout: 120000 },
+      );
+      return {
+        executed: true,
+        success: true,
+        output: `${stdout}\n${stderr}`.trim(),
+      };
+    } catch (err) {
+      const execErr = err as { stdout?: string; stderr?: string; message?: string };
+      return {
+        executed: true,
+        success: false,
+        output: `${execErr.stdout ?? ''}\n${execErr.stderr ?? ''}\n${execErr.message ?? ''}`.trim(),
+      };
+    }
+  }
+
+  verifyExportedAssets(projectRoot: string, relDir = 'Assets/Exports'): AssetVerificationRecord[] {
+    const dir = path.join(projectRoot, relDir);
+    if (!fs.existsSync(dir)) return [];
+
+    const imported = new Set<string>();
+    const manifestPath = path.join(dir, 'import_manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+          importedAssets?: Array<{ file?: string; imported?: boolean }>;
+        };
+        for (const item of parsed.importedAssets ?? []) {
+          if (item.imported && item.file) imported.add(item.file.toLowerCase());
+        }
+      } catch {
+        // Ignore malformed manifest
+      }
+    }
+
+    const out: AssetVerificationRecord[] = [];
+    for (const fname of fs.readdirSync(dir).sort()) {
+      if (!/\.(fbx|gltf|glb)$/i.test(fname)) continue;
+      const full = path.join(dir, fname);
+      const stat = fs.statSync(full);
+      if (!stat.isFile()) continue;
+      out.push({
+        fileName: fname,
+        relativePath: `${relDir}/${fname}`.replace(/\\/g, '/'),
+        sizeBytes: stat.size,
+        nonEmpty: stat.size > 0,
+        importedIntoUe5: imported.has(fname.toLowerCase()),
+      });
+    }
+    return out;
+  }
+
+  async runUe5PythonScript(
+    uprojectPath: string,
+    scriptPath: string,
+    toolchain: DetectedToolchain,
+  ): Promise<{ executed: boolean; success: boolean; output: string }> {
+    if (!toolchain.unrealEditorCmdPath || !fs.existsSync(uprojectPath) || !fs.existsSync(scriptPath)) {
+      return {
+        executed: false,
+        success: false,
+        output: 'UnrealEditor-Cmd.exe, .uproject, or Python script missing on current host.',
+      };
+    }
+    if (!toolchain.hasPythonPlugin) {
+      return {
+        executed: false,
+        success: false,
+        output: 'PythonScriptPlugin not detected in this Unreal Engine installation.',
+      };
+    }
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        toolchain.unrealEditorCmdPath,
+        [uprojectPath, `-ExecutePythonScript=${scriptPath}`, '-unattended', '-nopause', '-NullRHI', '-Log'],
+        { timeout: 180000 },
+      );
+      const combined = `${stdout}\n${stderr}`.trim();
+      const hasPyError = /logpython:\s*error:|traceback \(most recent call last\):/i.test(combined);
+      return {
+        executed: true,
+        success: !hasPyError,
+        output: combined,
+      };
+    } catch (err) {
+      const execErr = err as { stdout?: string; stderr?: string; message?: string };
+      return {
+        executed: true,
+        success: false,
+        output: `${execErr.stdout ?? ''}\n${execErr.stderr ?? ''}\n${execErr.message ?? ''}`.trim(),
+      };
+    }
+  }
+
+  async runUe5AutomationTests(
+    uprojectPath: string,
+    projectName: string,
+    toolchain: DetectedToolchain,
+  ): Promise<{ executed: boolean; success: boolean; output: string }> {
+    if (!toolchain.unrealEditorCmdPath || !fs.existsSync(uprojectPath)) {
+      return {
+        executed: false,
+        success: false,
+        output: 'UnrealEditor-Cmd.exe not found on current host.',
+      };
+    }
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        toolchain.unrealEditorCmdPath,
+        [
+          uprojectPath,
+          `-ExecCmds=Automation RunTests ${projectName}; Quit`,
+          '-unattended',
+          '-nopause',
+          '-NullRHI',
+          '-Log',
+        ],
+        { timeout: 240000 },
+      );
+      const combined = `${stdout}\n${stderr}`.trim();
+      const hasFailure = /test failed|result=\{fail\}/i.test(combined);
+      return {
+        executed: true,
+        success: !hasFailure,
+        output: combined,
+      };
+    } catch (err) {
+      const execErr = err as { stdout?: string; stderr?: string; message?: string };
+      return {
+        executed: true,
+        success: false,
+        output: `${execErr.stdout ?? ''}\n${execErr.stderr ?? ''}\n${execErr.message ?? ''}`.trim(),
+      };
+    }
   }
 
   async runUnrealBuild(

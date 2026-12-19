@@ -41,6 +41,7 @@ pub struct UnrealInstallation {
     pub editor_path: Option<String>,
     pub editor_cmd_path: Option<String>,
     pub run_uat_path: Option<String>,
+    pub has_python_plugin: bool,
     pub is_complete: bool,
 }
 
@@ -89,6 +90,15 @@ pub struct StudioPaths {
     pub projects_root: String,
     pub models_root: String,
     pub install_state_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportedAssetInfo {
+    pub file_name: String,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub non_empty: bool,
+    pub imported_into_ue5: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +324,9 @@ pub(crate) fn inspect_ue_root(version: String, root: PathBuf) -> Option<UnrealIn
     let run_uat_path = run_uat_win
         .exists()
         .then(|| run_uat_win.to_string_lossy().to_string());
+    let py_plugin_win =
+        root.join("Engine/Plugins/Experimental/PythonScriptPlugin/PythonScriptPlugin.uplugin");
+    let has_python_plugin = py_plugin_win.exists();
     let is_complete = ubt_path.is_some() && editor_cmd_path.is_some();
 
     if ubt_path.is_none() && editor_path.is_none() {
@@ -327,6 +340,7 @@ pub(crate) fn inspect_ue_root(version: String, root: PathBuf) -> Option<UnrealIn
         editor_path,
         editor_cmd_path,
         run_uat_path,
+        has_python_plugin,
         is_complete,
     })
 }
@@ -375,7 +389,9 @@ pub fn run() {
             commands::run_unreal_build,
             commands::package_win64_project,
             commands::run_ue5_python_script,
+            commands::run_ue5_automation_tests,
             commands::run_blender_script,
+            commands::verify_exported_assets,
             commands::launch_ue5_project
         ])
         .run(tauri::generate_context!())

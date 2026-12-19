@@ -1,8 +1,53 @@
 import type { GameSpecification, GeneratedProjectFile } from './types';
 
+export interface ResolvedUeVersionSettings {
+  engineAssociation: string;
+  buildSettingsVersion: string;
+  includeOrderVersion: string;
+}
+
+export function resolveUeVersionSettings(rawVersion?: string | null): ResolvedUeVersionSettings {
+  const cleaned = (rawVersion ?? '').trim();
+  const match = cleaned.match(/(\d+)\.(\d+)/);
+  if (match) {
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    if (major === 5 && minor >= 5) {
+      return {
+        engineAssociation: `5.${minor}`,
+        buildSettingsVersion: 'BuildSettingsVersion.V5',
+        includeOrderVersion: 'EngineIncludeOrderVersion.Unreal5_5',
+      };
+    }
+    if (major === 5 && minor === 3) {
+      return {
+        engineAssociation: '5.3',
+        buildSettingsVersion: 'BuildSettingsVersion.V4',
+        includeOrderVersion: 'EngineIncludeOrderVersion.Unreal5_3',
+      };
+    }
+    if (major === 5) {
+      return {
+        engineAssociation: `5.${minor}`,
+        buildSettingsVersion: 'BuildSettingsVersion.V5',
+        includeOrderVersion: 'EngineIncludeOrderVersion.Unreal5_4',
+      };
+    }
+  }
+  return {
+    engineAssociation: '5.4',
+    buildSettingsVersion: 'BuildSettingsVersion.V5',
+    includeOrderVersion: 'EngineIncludeOrderVersion.Unreal5_4',
+  };
+}
+
 export class UnrealProjectGenerator {
-  generateBaseProject(spec: GameSpecification): GeneratedProjectFile[] {
+  generateBaseProject(
+    spec: GameSpecification,
+    detectedUeVersion?: string | null,
+  ): GeneratedProjectFile[] {
     const mod = spec.projectName;
+    const ueVer = resolveUeVersionSettings(detectedUeVersion);
     const hasVehicles = spec.requiredSubsystems.includes('Vehicle');
     const hasWorldPartition = spec.performanceBudget.worldPartition;
 
@@ -19,7 +64,7 @@ export class UnrealProjectGenerator {
 
     const uproject = {
       FileVersion: 3,
-      EngineAssociation: '5.4',
+      EngineAssociation: ueVer.engineAssociation,
       Category: '',
       Description: spec.originalPrompt.slice(0, 240),
       Modules: [
@@ -48,8 +93,8 @@ public class ${mod}Target : TargetRules
 \tpublic ${mod}Target(TargetInfo Target) : base(Target)
 \t{
 \t\tType = TargetType.Game;
-\t\tDefaultBuildSettings = BuildSettingsVersion.V5;
-\t\tIncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_4;
+\t\tDefaultBuildSettings = ${ueVer.buildSettingsVersion};
+\t\tIncludeOrderVersion = ${ueVer.includeOrderVersion};
 \t\tExtraModuleNames.Add("${mod}");
 \t}
 }
@@ -63,8 +108,8 @@ public class ${mod}EditorTarget : TargetRules
 \tpublic ${mod}EditorTarget(TargetInfo Target) : base(Target)
 \t{
 \t\tType = TargetType.Editor;
-\t\tDefaultBuildSettings = BuildSettingsVersion.V5;
-\t\tIncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_4;
+\t\tDefaultBuildSettings = ${ueVer.buildSettingsVersion};
+\t\tIncludeOrderVersion = ${ueVer.includeOrderVersion};
 \t\tExtraModuleNames.Add("${mod}");
 \t}
 }
@@ -247,22 +292,32 @@ def build_world():
 
 ${
   spec.environments.some((e) => e.biome.includes('Urban'))
-    ? `    # Construct modular urban block layout
-    cube_mesh = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cube.Cube")
+    ? `    # Construct modular urban block layout (prefer imported Blender FBX mesh)
+    city_mesh = (
+        unreal.EditorAssetLibrary.load_asset("/Game/Meshes/SM_CityTowerBase.SM_CityTowerBase")
+        or unreal.EditorAssetLibrary.load_asset("/Game/Meshes/SM_ForgeStructure.SM_ForgeStructure")
+    )
+    using_fallback = city_mesh is None
+    if using_fallback:
+        unreal.log_warning("GAMEFORGE AI: Blender building FBX not found in /Game/Meshes; falling back to /Engine/BasicShapes/Cube.")
+        city_mesh = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cube.Cube")
     for idx_x in range(-3, 4):
         for idx_y in range(-3, 4):
             if abs(idx_x) <= 1 and abs(idx_y) <= 1:
                 continue  # Leave central intersection plaza open for PlayerStart & vehicles
             building = actor_subsystem.spawn_actor_from_class(
                 unreal.StaticMeshActor,
-                unreal.Vector(idx_x * 2600.0, idx_y * 2600.0, 600.0),
-                unreal.Rotator(0.0, 0.0, 0.0),
+                unreal.Vector(idx_x * 2600.0, idx_y * 2600.0, 0.0 if not using_fallback else 600.0),
+                unreal.Rotator(0.0, (idx_x + idx_y) * 90.0, 0.0),
             )
-            if building and cube_mesh:
+            if building and city_mesh:
                 building.set_actor_label(f"CityBlock_{idx_x}_{idx_y}")
-                building.static_mesh_component.set_static_mesh(cube_mesh)
-                height_scale = 8.0 + ((abs(idx_x * 3 + idx_y) % 5) * 4.0)
-                building.set_actor_scale3d(unreal.Vector(14.0, 14.0, height_scale))
+                building.static_mesh_component.set_static_mesh(city_mesh)
+                height_scale = 1.0 + ((abs(idx_x * 3 + idx_y) % 4) * 0.35) if not using_fallback else 8.0 + ((abs(idx_x * 3 + idx_y) % 5) * 4.0)
+                if using_fallback:
+                    building.set_actor_scale3d(unreal.Vector(14.0, 14.0, height_scale))
+                else:
+                    building.set_actor_scale3d(unreal.Vector(1.0, 1.0, height_scale))
 `
     : ''
 }
@@ -446,8 +501,70 @@ Procedural Blender \`bpy\` scripts generate base geometric structures, vehicles,
         system: 'Core',
       },
       {
+        relativePath: `Config/DefaultEditor.ini`,
+        content: `[/Script/UnrealEd.EditorLoadingSavingSettings]\nbAutoSaveEnable=True\n\n[/Script/PythonScriptPlugin.PythonScriptPluginSettings]\nbDeveloperMode=True\n`,
+        category: 'config',
+        system: 'Core',
+      },
+      {
         relativePath: `Content/Python/setup_world.py`,
         content: setupWorldPy,
+        category: 'ue_python',
+        system: 'Core',
+      },
+      {
+        relativePath: `Content/Python/verify_level.py`,
+        content: `"""
+GAMEFORGE AI - Unreal Engine 5 Level & Actor Verification Script
+Verifies MainWorld exists and contains required spawn/lighting actors.
+Writes Saved/Logs/level_verification.json with honest results.
+"""
+import json
+import os
+import unreal
+
+LEVEL_PATH = "/Game/Maps/MainWorld"
+
+def verify_level():
+    exists = unreal.EditorAssetLibrary.does_asset_exist(LEVEL_PATH)
+    result = {
+        "levelPath": LEVEL_PATH,
+        "levelExists": bool(exists),
+        "hasPlayerStart": False,
+        "hasDirectionalLight": False,
+        "hasSkyAtmosphere": False,
+        "actorCount": 0,
+        "importedMeshCount": 0,
+    }
+    if exists:
+        level_sub = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+        level_sub.load_level(LEVEL_PATH)
+        actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        actors = actor_sub.get_all_level_actors()
+        result["actorCount"] = len(actors)
+        for actor in actors:
+            cls_name = actor.get_class().get_name()
+            if cls_name == "PlayerStart":
+                result["hasPlayerStart"] = True
+            elif cls_name == "DirectionalLight":
+                result["hasDirectionalLight"] = True
+            elif cls_name == "SkyAtmosphere":
+                result["hasSkyAtmosphere"] = True
+    if unreal.EditorAssetLibrary.does_directory_exist("/Game/Meshes"):
+        result["importedMeshCount"] = len(unreal.EditorAssetLibrary.list_assets("/Game/Meshes", recursive=True))
+
+    out_dir = os.path.join(unreal.Paths.project_saved_dir(), "Logs")
+    os.makedirs(out_dir, exist_ok=True)
+    out_file = os.path.join(out_dir, "level_verification.json")
+    with open(out_file, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=2)
+    unreal.log(f"GAMEFORGE_LEVEL_VERIFY: {json.dumps(result)}")
+    if not (result["levelExists"] and result["hasPlayerStart"]):
+        unreal.log_error("GAMEFORGE AI: Level verification failed (missing level or PlayerStart).")
+
+if __name__ == "__main__":
+    verify_level()
+`,
         category: 'ue_python',
         system: 'Core',
       },
