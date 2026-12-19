@@ -41,6 +41,25 @@ function readUnrealVersion(ueRoot: string): string | null {
   return match ? match[1] : null;
 }
 
+function readLatestUeLog(projectRoot: string): string {
+  const logsDir = path.join(projectRoot, 'Saved', 'Logs');
+  if (!fs.existsSync(logsDir)) return '';
+  try {
+    const candidates = fs
+      .readdirSync(logsDir)
+      .filter((f) => f.toLowerCase().endsWith('.log'))
+      .map((f) => {
+        const full = path.join(logsDir, f);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    if (candidates.length === 0) return '';
+    return fs.readFileSync(candidates[0].full, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
 export class BuildManager {
   async detectToolchain(
     customUePath?: string,
@@ -166,13 +185,15 @@ export class BuildManager {
     try {
       const { stdout, stderr } = await execFileAsync(
         blenderPath,
-        ['--background', '--python', scriptPath, '--', '--out', exportDir],
+        ['--background', '--python-exit-code', '1', '--python', scriptPath, '--', '--out', exportDir],
         { timeout: 120000 },
       );
+      const combined = `${stdout}\n${stderr}`.trim();
+      const hasPyError = /traceback \(most recent call last\):/i.test(combined);
       return {
         executed: true,
-        success: true,
-        output: `${stdout}\n${stderr}`.trim(),
+        success: !hasPyError,
+        output: combined,
       };
     } catch (err) {
       const execErr = err as { stdout?: string; stderr?: string; message?: string };
@@ -245,8 +266,11 @@ export class BuildManager {
         [uprojectPath, `-ExecutePythonScript=${scriptPath}`, '-unattended', '-nopause', '-NullRHI', '-Log'],
         { timeout: 180000 },
       );
+      const latestLog = readLatestUeLog(path.dirname(uprojectPath));
       const combined = `${stdout}\n${stderr}`.trim();
-      const hasPyError = /logpython:\s*error:|traceback \(most recent call last\):/i.test(combined);
+      const hasPyError = /logpython:\s*error:|traceback \(most recent call last\):/i.test(
+        `${combined}\n${latestLog}`,
+      );
       return {
         executed: true,
         success: !hasPyError,
@@ -287,12 +311,17 @@ export class BuildManager {
         ],
         { timeout: 240000 },
       );
+      const latestLog = readLatestUeLog(path.dirname(uprojectPath));
       const combined = `${stdout}\n${stderr}`.trim();
-      const hasFailure = /test failed|result=\{fail\}/i.test(combined);
+      const searchable = `${combined}\n${latestLog}`;
+      const hasFailure = /test failed|result=\{fail\}/i.test(searchable);
+      const hasEvidence = /test completed|result=\{success\}/i.test(searchable);
       return {
         executed: true,
-        success: !hasFailure,
-        output: combined,
+        success: !hasFailure && hasEvidence,
+        output: hasEvidence
+          ? combined
+          : `${combined}\nNo positive UE5 automation test completion marker found in output/logs.`.trim(),
       };
     } catch (err) {
       const execErr = err as { stdout?: string; stderr?: string; message?: string };
@@ -329,7 +358,13 @@ export class BuildManager {
           ? [`${projectName}Editor`, 'Win64', 'Development', `-Project=${uprojectPath}`, '-WaitMutex', '-FromMsBuild']
           : [`${projectName}Editor`, 'Linux', 'Development', `-Project=${uprojectPath}`];
 
-      const { stdout, stderr } = await execFileAsync(toolchain.unrealBuildToolPath, args, {
+      const bin = toolchain.unrealBuildToolPath.toLowerCase().endsWith('.dll')
+        ? 'dotnet'
+        : toolchain.unrealBuildToolPath;
+      const finalArgs =
+        bin === 'dotnet' ? [toolchain.unrealBuildToolPath, ...args] : args;
+
+      const { stdout, stderr } = await execFileAsync(bin, finalArgs, {
         timeout: 180000,
       });
 

@@ -18,7 +18,7 @@ jobs:
       - name: Checkout tagged commit
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 22 LTS
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -42,9 +42,12 @@ jobs:
       - name: Install frontend dependencies (reproducible npm ci)
         run: npm ci
 
-      - name: Run checks and build frontend
+      - name: Verify TypeScript Windows x64 compiler and run checks
         shell: pwsh
         run: |
+          if (-not (Test-Path "node_modules/@typescript/typescript-win32-x64")) {
+            throw "Missing @typescript/typescript-win32-x64 after npm ci!"
+          }
           npm run lint
           npm test
           npm run build
@@ -56,14 +59,28 @@ jobs:
       - name: Check Rust compilation and run unit tests
         shell: pwsh
         run: |
-          cargo check --manifest-path windows-studio/src-tauri/Cargo.toml
-          cargo test --manifest-path windows-studio/src-tauri/Cargo.toml
+          cargo check --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+          cargo test --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Validate Tauri v2 configuration and icons
+        shell: pwsh
+        run: |
+          $conf = Get-Content "windows-studio/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          if (-not $conf.productName -or -not $conf.identifier) {
+            throw "Invalid Tauri configuration: missing productName or identifier."
+          }
+          foreach ($icon in $conf.bundle.icon) {
+            $iconPath = Join-Path "windows-studio/src-tauri" $icon
+            if (-not (Test-Path $iconPath) -or (Get-Item $iconPath).Length -eq 0) {
+              throw "Missing or empty required Tauri icon: $iconPath"
+            }
+          }
 
       - name: Build Windows x64 installers (NSIS & MSI)
         working-directory: windows-studio
         run: npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis,msi
 
-      - name: Collect installers and generate SHA-256 checksums
+      - name: Verify installers, headers, and generate SHA-256 checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
@@ -75,6 +92,13 @@ jobs:
           foreach ($f in $files) {
             if ($f.Length -lt 100000) {
               throw "Release aborted: installer file too small: $($f.Name)"
+            }
+            $header = [System.IO.File]::ReadAllBytes($f.FullName)[0..3]
+            if ($f.Extension -eq ".exe" -and ($header[0] -ne 0x4D -or $header[1] -ne 0x5A)) {
+              throw "Release aborted: invalid PE/MZ header in $($f.Name)"
+            }
+            if ($f.Extension -eq ".msi" -and ($header[0] -ne 0xD0 -or $header[1] -ne 0xCF -or $header[2] -ne 0x11 -or $header[3] -ne 0xE0)) {
+              throw "Release aborted: invalid OLE header in $($f.Name)"
             }
             Copy-Item $f.FullName -Destination "release-artifacts/" -Force
             $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()

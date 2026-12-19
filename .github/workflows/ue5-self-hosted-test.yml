@@ -2,7 +2,7 @@ name: UE5 3D Test Project (Self-Hosted Windows)
 
 # GitHub-hosted runners do NOT include Unreal Engine 5.
 # Run this workflow only on a self-hosted Windows runner with:
-#   - Official Unreal Engine 5.4+ installed via Epic Games Launcher
+#   - Official Unreal Engine 5.3+ / 5.4+ / 5.5+ installed via Epic Games Launcher
 #   - Visual Studio 2022 C++ Game Development workload
 #   - Runner labels: [self-hosted, windows, ue5]
 #   - Repository variable UE5_ROOT pointing to UE installation (e.g. C:\Program Files\Epic Games\UE_5.4)
@@ -30,8 +30,12 @@ jobs:
           $root = if ("${{ vars.UE5_ROOT }}" -ne "") { "${{ vars.UE5_ROOT }}" } else { "C:\Program Files\Epic Games\UE_5.4" }
           $ubt = Join-Path $root "Engine\Binaries\DotNET\UnrealBuildTool\UnrealBuildTool.exe"
           $editorCmd = Join-Path $root "Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
+          $pyPlugin = Join-Path $root "Engine\Plugins\Experimental\PythonScriptPlugin\PythonScriptPlugin.uplugin"
           if (-not (Test-Path $ubt) -or -not (Test-Path $editorCmd)) {
             throw "Unreal Engine 5 not found at $root. Set repository variable UE5_ROOT."
+          }
+          if (-not (Test-Path $pyPlugin)) {
+            throw "PythonScriptPlugin not found inside $root."
           }
           "ubt=$ubt" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "editor_cmd=$editorCmd" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -41,6 +45,7 @@ jobs:
         run: |
           $proj = (Resolve-Path "ue5-test-project\GameForgeTest3D\GameForgeTest3D.uproject").Path
           & "${{ steps.ue5.outputs.ubt }}" GameForgeTest3DEditor Win64 Development "-Project=$proj" -WaitMutex -NoHotReload
+          if ($LASTEXITCODE -ne 0) { throw "UnrealBuildTool exited with code $LASTEXITCODE" }
 
       - name: Build playable 3D level via Editor Python script
         shell: pwsh
@@ -48,12 +53,31 @@ jobs:
           $proj = (Resolve-Path "ue5-test-project\GameForgeTest3D\GameForgeTest3D.uproject").Path
           $py = (Resolve-Path "ue5-test-project\GameForgeTest3D\Content\Python\setup_test_level.py").Path
           & "${{ steps.ue5.outputs.editor_cmd }}" $proj "-ExecutePythonScript=$py" -unattended -nopause -NullRHI -Log
+          if ($LASTEXITCODE -ne 0) { throw "UE5 Python level setup exited with code $LASTEXITCODE" }
+          $logs = Get-ChildItem "ue5-test-project\GameForgeTest3D\Saved\Logs\*.log" -ErrorAction SilentlyContinue
+          foreach ($log in $logs) {
+            $txt = Get-Content $log.FullName -Raw
+            if ($txt -match "LogPython:\s*Error:" -or $txt -match "Traceback \(most recent call last\):") {
+              throw "Python error detected in UE5 log: $($log.Name)"
+            }
+          }
 
-      - name: Run UE5 AFunctionalTest automation suite
+      - name: Run UE5 AFunctionalTest automation suite and verify completion evidence
         shell: pwsh
         run: |
           $proj = (Resolve-Path "ue5-test-project\GameForgeTest3D\GameForgeTest3D.uproject").Path
           & "${{ steps.ue5.outputs.editor_cmd }}" $proj "-ExecCmds=Automation RunTests GameForgeTest3D; Quit" -unattended -nopause -NullRHI -Log
+          if ($LASTEXITCODE -ne 0) { throw "UE5 Automation run exited with code $LASTEXITCODE" }
+          $logs = Get-ChildItem "ue5-test-project\GameForgeTest3D\Saved\Logs\*.log" | Sort-Object LastWriteTime -Descending
+          if (-not $logs) { throw "No UE5 automation log file generated — refusing to report PASS." }
+          $txt = Get-Content $logs[0].FullName -Raw
+          if ($txt -match "Test Failed" -or $txt -match "Result=\{Fail\}") {
+            throw "UE5 Automation test failure detected in $($logs[0].Name)"
+          }
+          if ($txt -notmatch "Test Completed" -and $txt -notmatch "Result=\{Success\}") {
+            throw "No positive test completion marker found in $($logs[0].Name) — refusing to report PASS."
+          }
+          Write-Host "UE5 Automation tests verified PASS from $($logs[0].Name)."
 
       - name: Upload UE5 automation logs
         if: always()

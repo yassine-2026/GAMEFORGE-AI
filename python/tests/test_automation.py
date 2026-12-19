@@ -10,11 +10,13 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from gameforge_automation.terrain import generate_heightfield_grid
 from gameforge_automation.validator import (
+    validate_github_workflows,
     validate_lockfile_win32_x64,
     validate_python_syntax,
     validate_tauri_config,
     validate_tauri_rust_commands,
     validate_ue5_project_dir,
+    validate_windows_packaging_safety,
 )
 
 
@@ -56,6 +58,17 @@ class GameForgeAutomationTests(unittest.TestCase):
     def test_invalid_heightfield_size_raises(self) -> None:
         with self.assertRaises(ValueError):
             generate_heightfield_grid(size=1)
+
+    def test_windows_packaging_safety_guards(self) -> None:
+        commands_rs = REPO_ROOT / "windows-studio" / "src-tauri" / "src" / "commands.rs"
+        export_mgr = REPO_ROOT / "src" / "core" / "exportManager.ts"
+        errors = validate_windows_packaging_safety(commands_rs, export_mgr)
+        self.assertEqual(errors, [], f"Windows packaging safety errors: {errors}")
+
+    def test_github_workflows_hygiene(self) -> None:
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        errors = validate_github_workflows(wf_dir)
+        self.assertEqual(errors, [], f"GitHub workflow errors: {errors}")
 
 
 if __name__ == "__main__":

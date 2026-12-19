@@ -28,7 +28,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 22 LTS
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -84,11 +84,11 @@ jobs:
 
       - name: Check Rust compilation
         shell: pwsh
-        run: cargo check --manifest-path windows-studio/src-tauri/Cargo.toml
+        run: cargo check --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
 
       - name: Run Rust unit tests
         shell: pwsh
-        run: cargo test --manifest-path windows-studio/src-tauri/Cargo.toml
+        run: cargo test --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
 
       - name: Validate Tauri v2 configuration and icons
         shell: pwsh
@@ -99,8 +99,8 @@ jobs:
           }
           foreach ($icon in $conf.bundle.icon) {
             $iconPath = Join-Path "windows-studio/src-tauri" $icon
-            if (-not (Test-Path $iconPath)) {
-              throw "Missing required Tauri icon: $iconPath"
+            if (-not (Test-Path $iconPath) -or (Get-Item $iconPath).Length -eq 0) {
+              throw "Missing or empty required Tauri icon: $iconPath"
             }
           }
           Write-Host "Tauri config ($($conf.productName) v$($conf.version)) and icon files verified."
@@ -109,7 +109,7 @@ jobs:
         working-directory: windows-studio
         run: npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis,msi
 
-      - name: Verify installers and generate SHA-256 checksums
+      - name: Verify installer binaries, headers, and generate SHA-256 checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
@@ -122,16 +122,56 @@ jobs:
 
           $all = @($nsis) + @($msi) | Where-Object { $_ -ne $null }
           $sums = @()
+          $verified = @()
           foreach ($file in $all) {
             if ($file.Length -lt 100000) {
               throw "Installer appears unexpectedly small or corrupt: $($file.FullName) ($($file.Length) bytes)"
             }
+            $header = [System.IO.File]::ReadAllBytes($file.FullName)[0..3]
+            if ($file.Extension -eq ".exe") {
+              if ($header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
+                throw "Invalid Windows PE/MZ header in EXE installer: $($file.Name)"
+              }
+            } elseif ($file.Extension -eq ".msi") {
+              if ($header[0] -ne 0xD0 -or $header[1] -ne 0xCF -or $header[2] -ne 0x11 -or $header[3] -ne 0xE0) {
+                throw "Invalid OLE compound header in MSI installer: $($file.Name)"
+              }
+            }
             Copy-Item $file.FullName -Destination "release-artifacts/" -Force
             $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLower()
             $sums += "$hash  $($file.Name)"
+            $verified += @{ name = $file.Name; bytes = $file.Length; sha256 = $hash }
             Write-Host "Verified $($file.Name) ($($file.Length) bytes) SHA256=$hash"
           }
           $sums | Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Encoding UTF8
+
+          $report = @{
+            workflow = "Build Windows Installer"
+            commit = "${{ github.sha }}"
+            desktopCi = @{
+              npmCi = "PASS"
+              npmLint = "PASS"
+              npmTest = "PASS"
+              npmBuild = "PASS"
+              pythonTests = "PASS"
+              cargoCheck = "PASS"
+              cargoTest = "PASS"
+              tauriBuildWin64 = "PASS"
+              installerVerification = "PASS"
+            }
+            externalEngines = @{
+              blenderExecution = "BLOCKED (run blender-integration.yml)"
+              ue5AutomationTests = "BLOCKED (requires self-hosted runner with UE5)"
+              ue5WindowsPackaging = "BLOCKED (requires self-hosted runner with UE5)"
+            }
+            installers = $verified
+          }
+          $report | ConvertTo-Json -Depth 5 | Set-Content -Path "release-artifacts/desktop-build-report.json" -Encoding UTF8
+
+          "### GAMEFORGE AI Windows x64 Build Summary" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "- Desktop CI (npm ci / lint / test / build / python / cargo check / cargo test / Tauri NSIS+MSI): **PASS**" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "- Blender integration: **BLOCKED** (not installed on GitHub-hosted Desktop runner; use ``blender-integration.yml``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "- UE5 automation & Win64 packaging: **BLOCKED** (requires self-hosted Windows runner; use ``ue5-self-hosted-test.yml``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4

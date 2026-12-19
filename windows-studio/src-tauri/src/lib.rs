@@ -250,6 +250,39 @@ pub fn validate_local_ollama_endpoint(endpoint: &str) -> Result<String, String> 
     Ok(trimmed.to_string())
 }
 
+/// Validates a Windows batch argument passed through `cmd.exe /d /s /c` against shell metacharacters.
+pub fn validate_windows_cmd_arg(value: &str) -> Result<String, String> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\r' | '\n' | '\0'))
+    {
+        return Err(format!(
+            "Security violation: unsafe character in Windows command argument ({})",
+            value
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// Searches `Packaged/Win64` for a real non-empty UE5 packaged executable.
+pub fn find_packaged_win64_exe(archive_dir: &Path, project_name: &str) -> Option<PathBuf> {
+    let exe_name = format!("{}.exe", project_name);
+    let candidates = [
+        archive_dir.join("Windows").join(&exe_name),
+        archive_dir.join("WindowsNoEditor").join(&exe_name),
+        archive_dir.join(&exe_name),
+    ];
+    for cand in candidates {
+        if let Ok(meta) = std::fs::metadata(&cand) {
+            if meta.is_file() && meta.len() > 0 {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 pub fn classify_hardware_profile(ram_gb: f64, vram_gb: f64) -> (HardwareProfileTier, &'static str) {
     if ram_gb >= 24.0 && vram_gb >= 10.0 {
         (HardwareProfileTier::Workstation, "ADVANCED")
@@ -467,5 +500,29 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].0, "5.4");
         assert_eq!(parsed[1].0, "5.5");
+    }
+
+    #[test]
+    fn rejects_unsafe_windows_cmd_metacharacters() {
+        assert!(validate_windows_cmd_arg(r"C:\Program Files\Epic Games\UE_5.4\Engine\Build\BatchFiles\RunUAT.bat").is_ok());
+        assert!(validate_windows_cmd_arg("-project=C:\\Games\\MyGame.uproject").is_ok());
+        assert!(validate_windows_cmd_arg("MyGame & calc.exe").is_err());
+        assert!(validate_windows_cmd_arg("MyGame|whoami").is_err());
+        assert!(validate_windows_cmd_arg("MyGame\"quote").is_err());
+        assert!(validate_windows_cmd_arg("%COMSPEC%").is_err());
+    }
+
+    #[test]
+    fn locates_non_empty_packaged_win64_exe() {
+        let tmp = std::env::temp_dir().join(format!("gf_pkg_test_{}", std::process::id()));
+        let win_dir = tmp.join("Windows");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&win_dir).unwrap();
+        let exe_path = win_dir.join("DemoGame.exe");
+        std::fs::write(&exe_path, b"").unwrap();
+        assert!(find_packaged_win64_exe(&tmp, "DemoGame").is_none());
+        std::fs::write(&exe_path, b"MZfake-pe-header").unwrap();
+        assert_eq!(find_packaged_win64_exe(&tmp, "DemoGame"), Some(exe_path));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

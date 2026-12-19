@@ -240,3 +240,49 @@ def validate_tauri_rust_commands(src_dir: Path, runtime_client_path: Path) -> Li
     return errors
 
 
+def validate_windows_packaging_safety(commands_rs: Path, export_manager_ts: Path) -> List[str]:
+    """Ensure RunUAT.bat runs safely via cmd.exe, verifies non-empty EXE output, and checks Blender errors."""
+    errors: List[str] = []
+    cmd_text = commands_rs.read_text(encoding="utf-8")
+    exp_text = export_manager_ts.read_text(encoding="utf-8")
+
+    if 'Command::new("cmd.exe")' not in cmd_text or "validate_windows_cmd_arg" not in cmd_text:
+        errors.append("commands.rs must run RunUAT.bat safely via cmd.exe with validate_windows_cmd_arg.")
+    if "find_packaged_win64_exe" not in cmd_text:
+        errors.append("commands.rs must verify packaged Win64 .exe exists and is non-empty.")
+    if "--python-exit-code" not in cmd_text:
+        errors.append("commands.rs must pass --python-exit-code 1 to Blender headless runs.")
+    if "read_latest_ue_log" not in cmd_text:
+        errors.append("commands.rs must inspect UE5 Saved/Logs for Python and automation errors.")
+
+    if "execFileAsync('cmd.exe'" not in exp_text or "validateSafeWindowsArg" not in exp_text:
+        errors.append("exportManager.ts must invoke RunUAT.bat via cmd.exe with validateSafeWindowsArg.")
+    if "findPackagedWin64Exe" not in exp_text:
+        errors.append("exportManager.ts must verify non-empty packaged Win64 .exe output.")
+    return errors
+
+
+def validate_github_workflows(workflows_dir: Path) -> List[str]:
+    """Ensure GitHub Actions workflows define explicit minimal permissions and no hardcoded secrets."""
+    errors: List[str] = []
+    if not workflows_dir.is_dir():
+        return [f"Missing workflows directory: {workflows_dir}"]
+    required = {"windows-build.yml", "release.yml", "ue5-self-hosted-test.yml", "blender-integration.yml"}
+    present = {p.name for p in workflows_dir.glob("*.yml")}
+    for name in sorted(required - present):
+        errors.append(f"Missing required GitHub workflow: {name}")
+
+    secret_patterns = [r"AIza[0-9A-Za-z_-]{20,}", r"sk-[0-9A-Za-z]{20,}", r"ghp_[0-9A-Za-z]{20,}"]
+    for wf in sorted(workflows_dir.glob("*.yml")):
+        txt = wf.read_text(encoding="utf-8")
+        if "permissions:" not in txt:
+            errors.append(f"{wf.name}: missing explicit permissions: block.")
+        for pat in secret_patterns:
+            if re.search(pat, txt):
+                errors.append(f"{wf.name}: potential hardcoded secret matching {pat}.")
+        if "legacy-peer-deps" in txt or "npm install --force" in txt:
+            errors.append(f"{wf.name}: forbidden npm --force / --legacy-peer-deps usage.")
+    return errors
+
+
+

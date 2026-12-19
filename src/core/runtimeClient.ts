@@ -966,8 +966,8 @@ export async function exportWin64Flow(project: GameProjectRecord): Promise<{ ok:
   return {
     ok: res.success,
     message: res.success
-      ? `Packaged Win64 build inside ${project.rootPath}\\Packaged\\Win64`
-      : `RunUAT failed (exit ${res.exit_code}): ${res.stderr.slice(0, 300)}`,
+      ? `Packaged and verified Win64 build inside ${project.rootPath}\\Packaged\\Win64`
+      : `RunUAT failed (exit ${res.exit_code}): ${(res.stderr || res.stdout).slice(0, 350)}`,
   };
 }
 

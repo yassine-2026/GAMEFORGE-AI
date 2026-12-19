@@ -7,12 +7,36 @@ use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
 use crate::{
-    classify_hardware_profile, ensure_path_inside_project, infer_gpu_vendor, inspect_ue_root,
-    parse_launcher_installed_dat, studio_paths_internal, validate_local_ollama_endpoint,
-    validate_model_tag, validate_project_name, validate_winget_package, CommandExecutionOutput,
-    ExportedAssetInfo, InstallStateRecord, OllamaStatusSnapshot, ProjectFileInput, StudioPaths,
-    ToolchainSnapshot, UnrealInstallation, WindowsHardwareSnapshot, OLLAMA_DEFAULT_ENDPOINT,
+    classify_hardware_profile, ensure_path_inside_project, find_packaged_win64_exe,
+    infer_gpu_vendor, inspect_ue_root, parse_launcher_installed_dat, studio_paths_internal,
+    validate_local_ollama_endpoint, validate_model_tag, validate_project_name,
+    validate_windows_cmd_arg, validate_winget_package, CommandExecutionOutput, ExportedAssetInfo,
+    InstallStateRecord, OllamaStatusSnapshot, ProjectFileInput, StudioPaths, ToolchainSnapshot,
+    UnrealInstallation, WindowsHardwareSnapshot, OLLAMA_DEFAULT_ENDPOINT,
 };
+
+fn read_latest_ue_log(project_root: &Path) -> String {
+    let logs_dir = project_root.join("Saved").join("Logs");
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return String::new();
+    };
+    let mut latest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("log")) != Some(true) {
+            continue;
+        }
+        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if latest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            latest = Some((mtime, p));
+        }
+    }
+    latest
+        .and_then(|(_, p)| std::fs::read_to_string(p).ok())
+        .unwrap_or_default()
+}
 
 #[tauri::command]
 pub fn get_studio_paths() -> Result<StudioPaths, String> {
@@ -572,21 +596,36 @@ pub fn run_unreal_build(
 ) -> Result<CommandExecutionOutput, String> {
     let safe_name = validate_project_name(&project_name)?;
     let ubt = Path::new(&ubt_path);
-    if !ubt.exists() || ubt.file_name().and_then(|n| n.to_str()) != Some("UnrealBuildTool.exe") {
-        return Err("Invalid UnrealBuildTool.exe path.".to_string());
+    let ubt_file = ubt.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !ubt.is_file() || (ubt_file != "UnrealBuildTool.exe" && ubt_file != "UnrealBuildTool.dll") {
+        return Err("Invalid UnrealBuildTool executable or DLL path.".to_string());
     }
     let root = Path::new(&project_root);
     let uproject = ensure_path_inside_project(root, &format!("{}.uproject", safe_name))?;
-    if !uproject.exists() {
+    if !uproject.is_file() {
         return Err("Target .uproject file does not exist.".to_string());
     }
 
     let target = format!("{}Editor", safe_name);
     let proj_arg = format!("-Project={}", uproject.to_string_lossy());
-    let output = Command::new(ubt)
-        .args([&target, "Win64", "Development", &proj_arg, "-WaitMutex"])
-        .output()
-        .map_err(|e| format!("UnrealBuildTool execution error: {}", e))?;
+    let output = if ubt_file == "UnrealBuildTool.dll" {
+        Command::new("dotnet")
+            .args([
+                ubt.to_str().ok_or("Invalid UTF-8 UnrealBuildTool path")?,
+                &target,
+                "Win64",
+                "Development",
+                &proj_arg,
+                "-WaitMutex",
+            ])
+            .output()
+            .map_err(|e| format!("dotnet UnrealBuildTool execution error: {}", e))?
+    } else {
+        Command::new(ubt)
+            .args([&target, "Win64", "Development", &proj_arg, "-WaitMutex"])
+            .output()
+            .map_err(|e| format!("UnrealBuildTool execution error: {}", e))?
+    };
 
     Ok(CommandExecutionOutput {
         success: output.status.success(),
@@ -604,36 +643,55 @@ pub fn package_win64_project(
 ) -> Result<CommandExecutionOutput, String> {
     let safe_name = validate_project_name(&project_name)?;
     let uat = Path::new(&run_uat_path);
-    if !uat.exists() || uat.file_name().and_then(|n| n.to_str()) != Some("RunUAT.bat") {
+    if !uat.is_file() || uat.file_name().and_then(|n| n.to_str()) != Some("RunUAT.bat") {
         return Err("Invalid RunUAT.bat path.".to_string());
     }
     let root = Path::new(&project_root);
     let uproject = ensure_path_inside_project(root, &format!("{}.uproject", safe_name))?;
+    if !uproject.is_file() {
+        return Err("Target .uproject file does not exist.".to_string());
+    }
     let archive_dir = ensure_path_inside_project(root, "Packaged/Win64")?;
     std::fs::create_dir_all(&archive_dir).map_err(|e| e.to_string())?;
 
-    let output = Command::new(uat)
-        .args([
-            "BuildCookRun",
-            &format!("-project={}", uproject.to_string_lossy()),
-            "-noP4",
-            "-platform=Win64",
-            "-clientconfig=Shipping",
-            "-cook",
-            "-build",
-            "-stage",
-            "-pak",
-            "-archive",
-            &format!("-archivedirectory={}", archive_dir.to_string_lossy()),
-        ])
-        .output()
-        .map_err(|e| format!("RunUAT execution error: {}", e))?;
+    let uat_str = validate_windows_cmd_arg(uat.to_str().ok_or("Invalid UTF-8 RunUAT.bat path")?)?;
+    let proj_arg = validate_windows_cmd_arg(&format!("-project={}", uproject.to_string_lossy()))?;
+    let arch_arg = validate_windows_cmd_arg(&format!("-archivedirectory={}", archive_dir.to_string_lossy()))?;
+
+    let output = {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let batch_line = format!(
+                "\"\"{}\" BuildCookRun \"{}\" -noP4 -platform=Win64 -clientconfig=Shipping -cook -build -stage -pak -archive \"{}\"\"",
+                uat_str, proj_arg, arch_arg
+            );
+            Command::new("cmd.exe")
+                .args(["/d", "/s", "/c"])
+                .raw_arg(&batch_line)
+                .output()
+                .map_err(|e| format!("RunUAT via cmd.exe execution error: {}", e))?
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&uat_str, &proj_arg, &arch_arg);
+            return Err("Win64 RunUAT.bat packaging requires a Windows host.".to_string());
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let packaged_exe = find_packaged_win64_exe(&archive_dir, &safe_name);
+    let success = output.status.success() && packaged_exe.is_some();
+    if output.status.success() && packaged_exe.is_none() {
+        stderr.push_str("\nRunUAT exited 0 but no non-empty packaged Win64 .exe was verified inside Packaged/Win64.");
+    }
 
     Ok(CommandExecutionOutput {
-        success: output.status.success(),
+        success,
         exit_code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        stdout,
+        stderr,
     })
 }
 
@@ -664,6 +722,8 @@ pub fn run_blender_script(
     let output = Command::new(blender)
         .args([
             "--background",
+            "--python-exit-code",
+            "1",
             "--python",
             script.to_str().ok_or("Invalid UTF-8 script path")?,
             "--",
@@ -673,11 +733,16 @@ pub fn run_blender_script(
         .output()
         .map_err(|e| format!("Blender execution error: {}", e))?;
 
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let lower = format!("{}\n{}", stdout, stderr).to_lowercase();
+    let py_error = lower.contains("traceback (most recent call last):");
+
     Ok(CommandExecutionOutput {
-        success: output.status.success(),
+        success: output.status.success() && !py_error,
         exit_code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        stdout,
+        stderr,
     })
 }
 
@@ -689,7 +754,7 @@ pub fn run_ue5_python_script(
     script_rel_path: String,
 ) -> Result<CommandExecutionOutput, String> {
     let editor = Path::new(&editor_cmd_path);
-    if !editor.exists()
+    if !editor.is_file()
         || editor.file_name().and_then(|n| n.to_str()) != Some("UnrealEditor-Cmd.exe")
     {
         return Err("Invalid UnrealEditor-Cmd.exe path.".to_string());
@@ -722,7 +787,8 @@ pub fn run_ue5_python_script(
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let combined_lower = format!("{}\n{}", stdout, stderr).to_lowercase();
+    let latest_log = read_latest_ue_log(root);
+    let combined_lower = format!("{}\n{}\n{}", stdout, stderr, latest_log).to_lowercase();
     let python_error = combined_lower.contains("logpython: error:")
         || combined_lower.contains("traceback (most recent call last):");
     let success = output.status.success() && !python_error;
@@ -743,7 +809,7 @@ pub fn run_ue5_automation_tests(
 ) -> Result<CommandExecutionOutput, String> {
     let safe_name = validate_project_name(&project_name)?;
     let editor = Path::new(&editor_cmd_path);
-    if !editor.exists()
+    if !editor.is_file()
         || editor.file_name().and_then(|n| n.to_str()) != Some("UnrealEditor-Cmd.exe")
     {
         return Err("Invalid UnrealEditor-Cmd.exe path.".to_string());
@@ -767,12 +833,18 @@ pub fn run_ue5_automation_tests(
         .map_err(|e| format!("UnrealEditor-Cmd automation error: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let lower = format!("{}\n{}", stdout, stderr).to_lowercase();
+    let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let latest_log = read_latest_ue_log(root);
+    let lower = format!("{}\n{}\n{}", stdout, stderr, latest_log).to_lowercase();
     let failed_marker = lower.contains("test failed") || lower.contains("result={fail}");
+    let executed_evidence =
+        lower.contains("test completed") || lower.contains("result={success}");
+    if output.status.success() && !executed_evidence {
+        stderr.push_str("\nNo positive UE5 automation test completion marker found in output/logs.");
+    }
 
     Ok(CommandExecutionOutput {
-        success: output.status.success() && !failed_marker,
+        success: output.status.success() && !failed_marker && executed_evidence,
         exit_code: output.status.code().unwrap_or(-1),
         stdout,
         stderr,
@@ -852,12 +924,15 @@ pub fn launch_ue5_project(
     uproject_name: String,
 ) -> Result<bool, String> {
     let editor = Path::new(&editor_path);
-    if !editor.exists() || editor.file_name().and_then(|n| n.to_str()) != Some("UnrealEditor.exe")
+    if !editor.is_file() || editor.file_name().and_then(|n| n.to_str()) != Some("UnrealEditor.exe")
     {
         return Err("Invalid UnrealEditor.exe path.".to_string());
     }
     let root = Path::new(&project_root);
     let uproject = ensure_path_inside_project(root, &uproject_name)?;
+    if !uproject.is_file() {
+        return Err(format!("Target .uproject not found: {}", uproject_name));
+    }
 
     Command::new(editor)
         .arg(uproject)

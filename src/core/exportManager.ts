@@ -17,6 +17,33 @@ export interface ExportResult {
   message: string;
 }
 
+export function validateSafeWindowsArg(value: string): string {
+  if (!value || /[&|<>^%!"\r\n\0]/.test(value)) {
+    throw new Error(`Unsafe character rejected in Windows command argument: ${value}`);
+  }
+  return value;
+}
+
+export function findPackagedWin64Exe(archiveDir: string, projectName: string): string | null {
+  const exeName = `${projectName}.exe`;
+  const candidates = [
+    path.join(archiveDir, 'Windows', exeName),
+    path.join(archiveDir, 'WindowsNoEditor', exeName),
+    path.join(archiveDir, exeName),
+  ];
+  for (const cand of candidates) {
+    try {
+      const stat = fs.statSync(cand);
+      if (stat.isFile() && stat.size > 0) {
+        return cand;
+      }
+    } catch {
+      // Continue scanning candidates
+    }
+  }
+  return null;
+}
+
 export class ExportManager {
   async packageWin64(
     slug: string,
@@ -61,31 +88,23 @@ export class ExportManager {
     fs.mkdirSync(archiveDir, { recursive: true });
 
     try {
-      await execFileAsync(
-        toolchain.runUatPath,
-        [
-          'BuildCookRun',
-          `-project=${uprojectPath}`,
-          '-noP4',
-          '-platform=Win64',
-          '-clientconfig=Shipping',
-          '-cook',
-          '-build',
-          '-stage',
-          '-pak',
-          '-archive',
-          `-archivedirectory=${archiveDir}`,
-        ],
-        { timeout: 600000 },
-      );
+      const safeUat = validateSafeWindowsArg(toolchain.runUatPath);
+      const safeProject = validateSafeWindowsArg(`-project=${uprojectPath}`);
+      const safeArchive = validateSafeWindowsArg(`-archivedirectory=${archiveDir}`);
+      const cmdLine = `""${safeUat}" BuildCookRun "${safeProject}" -noP4 -platform=Win64 -clientconfig=Shipping -cook -build -stage -pak -archive "${safeArchive}""`;
 
-      const exeCandidate = path.join(archiveDir, 'Windows', `${project.record.name}.exe`);
-      if (!fs.existsSync(exeCandidate)) {
+      await execFileAsync('cmd.exe', ['/d', '/s', '/c', cmdLine], {
+        timeout: 600000,
+        windowsVerbatimArguments: true,
+      });
+
+      const exeCandidate = findPackagedWin64Exe(archiveDir, project.record.name);
+      if (!exeCandidate) {
         return {
           ok: false,
           mode: 'failed',
           outputPath: null,
-          message: `RunUAT completed but expected executable was not found at ${exeCandidate}.`,
+          message: `RunUAT exited cleanly but no non-empty ${project.record.name}.exe was found under ${archiveDir}.`,
         };
       }
 
@@ -93,8 +112,8 @@ export class ExportManager {
       return {
         ok: true,
         mode: 'win64_packaged_exe',
-        outputPath: archiveDir,
-        message: `Packaged playable Windows build at ${archiveDir}`,
+        outputPath: exeCandidate,
+        message: `Packaged and verified playable Windows build at ${exeCandidate}`,
       };
     } catch (err) {
       return {

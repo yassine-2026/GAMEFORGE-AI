@@ -1,0 +1,84 @@
+name: Blender Integration (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      install_blender:
+        description: "Install Blender via winget if not already present on runner"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-blender-assets:
+    name: Verify Headless Blender 3D Asset Pipeline
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies (npm ci)
+        run: npm ci
+
+      - name: Locate or install Blender
+        id: blender
+        shell: pwsh
+        run: |
+          $bin = Get-Command blender -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if (-not $bin) {
+            $found = Get-ChildItem "C:\Program Files\Blender Foundation" -Recurse -Filter "blender.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $bin = $found.FullName }
+          }
+          if (-not $bin -and "${{ inputs.install_blender }}" -eq "true") {
+            winget install --id BlenderFoundation.Blender -e --accept-package-agreements --accept-source-agreements
+            $found = Get-ChildItem "C:\Program Files\Blender Foundation" -Recurse -Filter "blender.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $bin = $found.FullName }
+          }
+          if (-not $bin) {
+            "status=BLOCKED" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "### Blender Integration: **BLOCKED**" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+            "Blender binary not found on runner." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+            exit 0
+          }
+          "status=AVAILABLE" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "bin=$bin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          & $bin --version | Select-Object -First 1
+
+      - name: Generate and execute procedural Blender FBX scripts
+        if: steps.blender.outputs.status == 'AVAILABLE'
+        shell: pwsh
+        run: |
+          npx tsx windows-studio/scripts/generate-blender-ci.ts
+          $exports = (New-Item -ItemType Directory -Force -Path "blender-ci-output\Exports").FullName
+          $scripts = Get-ChildItem "blender-ci-output\Assets\BlenderScripts\*.py"
+          if (-not $scripts) { throw "No generated Blender scripts found." }
+          foreach ($s in $scripts) {
+            Write-Host "Running Blender script: $($s.Name)"
+            & "${{ steps.blender.outputs.bin }}" --background --python-exit-code 1 --python $s.FullName -- --out $exports
+            if ($LASTEXITCODE -ne 0) { throw "Blender script failed: $($s.Name)" }
+          }
+          $fbx = Get-ChildItem "$exports\*.fbx" -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }
+          if (-not $fbx) { throw "No non-empty FBX files were exported by Blender." }
+          Write-Host "Verified $($fbx.Count) non-empty FBX asset(s)."
+          "### Blender Integration: **PASS**" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "Exported and verified $($fbx.Count) non-empty FBX asset(s)." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Upload exported Blender FBX assets
+        if: steps.blender.outputs.status == 'AVAILABLE'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GAMEFORGE-AI-Blender-FBX-Verification
+          path: blender-ci-output/Exports/*
+          if-no-files-found: error
+          retention-days: 14

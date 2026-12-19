@@ -12,6 +12,7 @@ import { AssetPipeline } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
 import { CodeGenerationEngine } from './codeGenerator';
 import { ErrorRepairEngine, MAX_REPAIR_ATTEMPTS } from './errorRepairEngine';
+import { findPackagedWin64Exe, validateSafeWindowsArg } from './exportManager';
 import {
   createInitialInstallerStages,
   INSTALLER_STAGES,
@@ -349,6 +350,30 @@ test('Multiplayer requests are honestly flagged covered: false in requirement pa
   const mp = parity.find((p) => p.requirement.toLowerCase().includes('multiplayer'));
   assert.ok(mp, 'Expected multiplayer requirement entry in parity list');
   assert.equal(mp.covered, false);
+});
+
+test('Windows RunUAT argument validator blocks shell metacharacters and finds non-empty packaged EXE', () => {
+  assert.equal(
+    validateSafeWindowsArg('C:\\Program Files\\Epic Games\\UE_5.4\\Engine\\Build\\BatchFiles\\RunUAT.bat'),
+    'C:\\Program Files\\Epic Games\\UE_5.4\\Engine\\Build\\BatchFiles\\RunUAT.bat',
+  );
+  assert.throws(() => validateSafeWindowsArg('Demo & calc.exe'));
+  assert.throws(() => validateSafeWindowsArg('Demo|whoami'));
+  assert.throws(() => validateSafeWindowsArg('%COMSPEC%'));
+  assert.throws(() => validateSafeWindowsArg('Demo"quote'));
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-win64-exe-'));
+  try {
+    const winDir = path.join(tmp, 'Windows');
+    fs.mkdirSync(winDir, { recursive: true });
+    const exe = path.join(winDir, 'MetroForge.exe');
+    fs.writeFileSync(exe, '');
+    assert.equal(findPackagedWin64Exe(tmp, 'MetroForge'), null);
+    fs.writeFileSync(exe, Buffer.from('MZtest-pe-header'));
+    assert.equal(findPackagedWin64Exe(tmp, 'MetroForge'), exe);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 
