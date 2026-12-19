@@ -6,11 +6,11 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release-windows:
-    name: Build, Verify & Publish Release (Windows x64)
+  build-and-verify-windows:
+    name: Build & Verify Release Artifacts (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 45
 
@@ -49,8 +49,11 @@ jobs:
             throw "Missing @typescript/typescript-win32-x64 after npm ci!"
           }
           npm run lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Python validation tests
         shell: pwsh
@@ -59,8 +62,19 @@ jobs:
       - name: Check Rust compilation and run unit tests
         shell: pwsh
         run: |
-          cargo check --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
-          cargo test --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+          if (Test-Path "windows-studio/src-tauri/Cargo.lock") {
+            cargo check --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            cargo generate-lockfile --manifest-path windows-studio/src-tauri/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo check --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Validate Tauri v2 configuration and icons
         shell: pwsh
@@ -80,7 +94,7 @@ jobs:
         working-directory: windows-studio
         run: npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis,msi
 
-      - name: Verify installers, headers, and generate SHA-256 checksums
+      - name: Verify installers, headers, MSI smoke test, and SHA-256 checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
@@ -97,14 +111,50 @@ jobs:
             if ($f.Extension -eq ".exe" -and ($header[0] -ne 0x4D -or $header[1] -ne 0x5A)) {
               throw "Release aborted: invalid PE/MZ header in $($f.Name)"
             }
-            if ($f.Extension -eq ".msi" -and ($header[0] -ne 0xD0 -or $header[1] -ne 0xCF -or $header[2] -ne 0x11 -or $header[3] -ne 0xE0)) {
-              throw "Release aborted: invalid OLE header in $($f.Name)"
+            if ($f.Extension -eq ".msi") {
+              if ($header[0] -ne 0xD0 -or $header[1] -ne 0xCF -or $header[2] -ne 0x11 -or $header[3] -ne 0xE0) {
+                throw "Release aborted: invalid OLE header in $($f.Name)"
+              }
+              $tmpExtract = Join-Path $env:RUNNER_TEMP ("gf_rel_msi_" + [Guid]::NewGuid().ToString("N"))
+              New-Item -ItemType Directory -Force -Path $tmpExtract | Out-Null
+              try {
+                $proc = Start-Process msiexec.exe -ArgumentList @("/a", "`"$($f.FullName)`"", "/qn", "TARGETDIR=`"$tmpExtract`"") -Wait -PassThru
+                if ($proc.ExitCode -ne 0) {
+                  throw "Release aborted: MSI smoke unpack failed with code $($proc.ExitCode)"
+                }
+                if (-not (Get-ChildItem -Path $tmpExtract -Recurse -Filter "*.exe" | Where-Object { $_.Length -gt 100000 })) {
+                  throw "Release aborted: MSI payload missing compiled executable."
+                }
+              } finally {
+                Remove-Item -Path $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+              }
             }
             Copy-Item $f.FullName -Destination "release-artifacts/" -Force
             $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
             $sums += "$hash  $($f.Name)"
           }
           $sums | Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Encoding UTF8
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-artifacts
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish Verified GitHub Release
+    needs: build-and-verify-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: verified-release-artifacts
+          path: release-artifacts
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

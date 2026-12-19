@@ -1,4 +1,4 @@
-import { buildAcceptanceTestReport } from './acceptanceTest';
+import { buildAcceptanceTestReport, evaluateReadyForWin64Play } from './acceptanceTest';
 import { selectOptimalModelsForHardware, AIModelManager } from './aiModelManager';
 import { AssetPipeline } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
@@ -887,6 +887,16 @@ export async function generateGameProjectFlow(params: {
     timestamp: p.finishedAt ?? now,
   }));
 
+  const readyForWin64Play = evaluateReadyForWin64Play({
+    compileSucceeded: buildSucceeded,
+    qaPassed: qaReport.overallPassed,
+    ueImportSucceeded,
+    ueLevelSucceeded,
+    ueTestsSucceeded,
+    exportedAssets,
+    acceptanceReport,
+  });
+
   const trace: AutonomousBuildTrace = {
     projectSlug: spec.projectSlug,
     startedAt,
@@ -894,20 +904,19 @@ export async function generateGameProjectFlow(params: {
     steps,
     phases,
     requirementParity: parity,
-    readyForWin64Play: buildSucceeded && qaReport.overallPassed && ueLevelSucceeded,
+    readyForWin64Play,
     createdAssets: exportedAssets,
     executionLogs: logs,
     acceptanceReport,
-    finalSummary:
-      buildSucceeded && qaReport.overallPassed && ueLevelSucceeded
-        ? {
-            ar: 'تم إنشاء المشروع وبناؤه وتشغيل سكربتات UE5 واختباراته بنجاح.',
-            en: 'Unreal Engine 5 project generated, compiled, imported, and verified natively.',
-          }
-        : {
-            ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل وحفظ تقرير القبول الصادق (PASS/BLOCKED/NOT_RUN) مع ملف .zip جاهز.',
-            en: 'Complete Unreal Engine 5 project generated with honest acceptance report (PASS/BLOCKED/NOT_RUN).',
-          },
+    finalSummary: readyForWin64Play
+      ? {
+          ar: 'تم إنشاء المشروع وبناؤه واستيراد الأصول وتشغيل سكربتات UE5 واختباراته بنجاح.',
+          en: 'Unreal Engine 5 project generated, compiled, imported, and verified natively.',
+        }
+      : {
+          ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل وحفظ تقرير القبول الصادق (PASS/BLOCKED/NOT_RUN) مع ملف .zip جاهز.',
+          en: 'Complete Unreal Engine 5 project generated with honest acceptance report (PASS/BLOCKED/NOT_RUN).',
+        },
   };
 
   await tauriInvoke<string>('write_project_files', {

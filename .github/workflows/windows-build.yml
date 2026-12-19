@@ -82,13 +82,28 @@ jobs:
         shell: pwsh
         run: python -m unittest discover -s python/tests -v
 
-      - name: Check Rust compilation
+      - name: Check Rust compilation and run Rust unit tests
+        id: rust
         shell: pwsh
-        run: cargo check --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
-
-      - name: Run Rust unit tests
-        shell: pwsh
-        run: cargo test --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+        run: |
+          $lockPath = "windows-studio/src-tauri/Cargo.lock"
+          if (Test-Path $lockPath) {
+            Write-Host "Committed Cargo.lock detected — running strict --locked checks."
+            "lock_mode=LOCKED" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            cargo check --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Warning "Cargo.lock not committed yet — generating via real Cargo on Windows runner. Download the generated Cargo.lock artifact and commit it to enable --locked CI."
+            "lock_mode=GENERATED_BY_RUNNER" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            cargo generate-lockfile --manifest-path windows-studio/src-tauri/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo check --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --manifest-path windows-studio/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Validate Tauri v2 configuration and icons
         shell: pwsh
@@ -109,7 +124,7 @@ jobs:
         working-directory: windows-studio
         run: npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis,msi
 
-      - name: Verify installer binaries, headers, and generate SHA-256 checksums
+      - name: Verify installer binaries, headers, MSI payload smoke test, and SHA-256
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
@@ -128,34 +143,53 @@ jobs:
               throw "Installer appears unexpectedly small or corrupt: $($file.FullName) ($($file.Length) bytes)"
             }
             $header = [System.IO.File]::ReadAllBytes($file.FullName)[0..3]
+            $smoke = "SKIPPED"
             if ($file.Extension -eq ".exe") {
               if ($header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
                 throw "Invalid Windows PE/MZ header in EXE installer: $($file.Name)"
               }
+              $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($file.FullName)
+              $smoke = "PE_HEADER_AND_VERSION_OK ($($fvi.FileVersion))"
             } elseif ($file.Extension -eq ".msi") {
               if ($header[0] -ne 0xD0 -or $header[1] -ne 0xCF -or $header[2] -ne 0x11 -or $header[3] -ne 0xE0) {
                 throw "Invalid OLE compound header in MSI installer: $($file.Name)"
+              }
+              $tmpExtract = Join-Path $env:RUNNER_TEMP ("gf_msi_check_" + [Guid]::NewGuid().ToString("N"))
+              New-Item -ItemType Directory -Force -Path $tmpExtract | Out-Null
+              try {
+                $proc = Start-Process msiexec.exe -ArgumentList @("/a", "`"$($file.FullName)`"", "/qn", "TARGETDIR=`"$tmpExtract`"") -Wait -PassThru
+                if ($proc.ExitCode -ne 0) {
+                  throw "MSI administrative unpack smoke test failed with exit code $($proc.ExitCode) for $($file.Name)"
+                }
+                $extractedExe = Get-ChildItem -Path $tmpExtract -Recurse -Filter "*.exe" | Where-Object { $_.Length -gt 100000 } | Select-Object -First 1
+                if (-not $extractedExe) {
+                  throw "MSI unpacked cleanly but contained no non-empty .exe payload!"
+                }
+                $smoke = "MSI_UNPACK_OK ($($extractedExe.Name), $($extractedExe.Length) bytes)"
+              } finally {
+                Remove-Item -Path $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
               }
             }
             Copy-Item $file.FullName -Destination "release-artifacts/" -Force
             $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLower()
             $sums += "$hash  $($file.Name)"
-            $verified += @{ name = $file.Name; bytes = $file.Length; sha256 = $hash }
-            Write-Host "Verified $($file.Name) ($($file.Length) bytes) SHA256=$hash"
+            $verified += @{ name = $file.Name; bytes = $file.Length; sha256 = $hash; smokeTest = $smoke }
+            Write-Host "Verified $($file.Name) ($($file.Length) bytes) SHA256=$hash Smoke=$smoke"
           }
           $sums | Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Encoding UTF8
 
           $report = @{
             workflow = "Build Windows Installer"
             commit = "${{ github.sha }}"
+            cargoLockMode = "${{ steps.rust.outputs.lock_mode }}"
             desktopCi = @{
               npmCi = "PASS"
               npmLint = "PASS"
               npmTest = "PASS"
               npmBuild = "PASS"
               pythonTests = "PASS"
-              cargoCheck = "PASS"
-              cargoTest = "PASS"
+              cargoCheck = "PASS (${{ steps.rust.outputs.lock_mode }})"
+              cargoTest = "PASS (${{ steps.rust.outputs.lock_mode }})"
               tauriBuildWin64 = "PASS"
               installerVerification = "PASS"
             }
@@ -169,9 +203,10 @@ jobs:
           $report | ConvertTo-Json -Depth 5 | Set-Content -Path "release-artifacts/desktop-build-report.json" -Encoding UTF8
 
           "### GAMEFORGE AI Windows x64 Build Summary" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          "- Desktop CI (npm ci / lint / test / build / python / cargo check / cargo test / Tauri NSIS+MSI): **PASS**" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          "- Blender integration: **BLOCKED** (not installed on GitHub-hosted Desktop runner; use ``blender-integration.yml``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          "- UE5 automation & Win64 packaging: **BLOCKED** (requires self-hosted Windows runner; use ``ue5-self-hosted-test.yml``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "- Cargo.lock mode: **${{ steps.rust.outputs.lock_mode }}**" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "- Desktop CI (npm ci / lint / test / build / python / cargo / Tauri NSIS+MSI / smoke test): **PASS**" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "- Blender integration: **BLOCKED** (run ``blender-integration.yml``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "- UE5 automation & Win64 packaging: **BLOCKED** (run ``ue5-self-hosted-test.yml`` on self-hosted runner)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
@@ -179,4 +214,13 @@ jobs:
           name: GAMEFORGE-AI-Windows-x64-Installers
           path: release-artifacts/*
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Cargo-generated Cargo.lock for future --locked builds
+        if: steps.rust.outputs.lock_mode == 'GENERATED_BY_RUNNER'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GAMEFORGE-AI-Generated-CargoLock
+          path: windows-studio/src-tauri/Cargo.lock
+          if-no-files-found: warn
           retention-days: 30

@@ -292,3 +292,32 @@ export function buildAcceptanceTestReport(input: AcceptanceTestInputs): Acceptan
     tests,
   };
 }
+
+export interface ReadyForWin64Input {
+  compileSucceeded: boolean;
+  qaPassed: boolean;
+  ueImportSucceeded: boolean;
+  ueLevelSucceeded: boolean;
+  ueTestsSucceeded: boolean;
+  exportedAssets: AssetVerificationRecord[];
+  acceptanceReport: AcceptanceTestReport;
+}
+
+/**
+ * Strictly requires native compilation, AutoQA pass, verified level setup,
+ * executed UE5 automation tests, imported non-empty assets (when exported),
+ * and zero failed acceptance checks. Never returns true on BLOCKED/NOT_RUN states.
+ */
+export function evaluateReadyForWin64Play(input: ReadyForWin64Input): boolean {
+  const nonEmptyCount = input.exportedAssets.filter((a) => a.nonEmpty).length;
+  const importedCount = input.exportedAssets.filter((a) => a.importedIntoUe5).length;
+  const assetsImportOk = nonEmptyCount === 0 || (input.ueImportSucceeded && importedCount > 0);
+  return (
+    input.compileSucceeded &&
+    input.qaPassed &&
+    assetsImportOk &&
+    input.ueLevelSucceeded &&
+    input.ueTestsSucceeded &&
+    input.acceptanceReport.summary.failed === 0
+  );
+}

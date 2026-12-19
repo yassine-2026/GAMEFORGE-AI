@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { evaluateReadyForWin64Play } from './acceptanceTest';
 import {
   selectOptimalModelsForHardware,
   VERIFIED_OPEN_SOURCE_MODELS,
@@ -374,6 +375,87 @@ test('Windows RunUAT argument validator blocks shell metacharacters and finds no
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('evaluateReadyForWin64Play stays false if any critical build, import, or test step is incomplete', () => {
+  const baseReport = {
+    suiteName: 'GAMEFORGE_AI_END_TO_END_ACCEPTANCE_TEST' as const,
+    projectName: 'Demo',
+    projectSlug: 'demo',
+    executedAt: new Date().toISOString(),
+    environment: {
+      osPlatform: 'win32',
+      unrealEngineDetected: true,
+      unrealVersion: '5.4',
+      blenderDetected: true,
+      ollamaRunning: true,
+    },
+    summary: { total: 16, passed: 16, failed: 0, blocked: 0, notRun: 0 },
+    tests: [],
+  };
+  const importedAsset = {
+    fileName: 'SM_CityTowerBase.fbx',
+    relativePath: 'Assets/Exports/SM_CityTowerBase.fbx',
+    sizeBytes: 4096,
+    nonEmpty: true,
+    importedIntoUe5: true,
+  };
+  const unimportedAsset = { ...importedAsset, importedIntoUe5: false };
+
+  assert.equal(
+    evaluateReadyForWin64Play({
+      compileSucceeded: true,
+      qaPassed: true,
+      ueImportSucceeded: true,
+      ueLevelSucceeded: true,
+      ueTestsSucceeded: true,
+      exportedAssets: [importedAsset],
+      acceptanceReport: baseReport,
+    }),
+    true,
+  );
+  // Missing UE5 automation tests -> false
+  assert.equal(
+    evaluateReadyForWin64Play({
+      compileSucceeded: true,
+      qaPassed: true,
+      ueImportSucceeded: true,
+      ueLevelSucceeded: true,
+      ueTestsSucceeded: false,
+      exportedAssets: [importedAsset],
+      acceptanceReport: baseReport,
+    }),
+    false,
+  );
+  // Non-empty exported FBX not imported -> false
+  assert.equal(
+    evaluateReadyForWin64Play({
+      compileSucceeded: true,
+      qaPassed: true,
+      ueImportSucceeded: false,
+      ueLevelSucceeded: true,
+      ueTestsSucceeded: true,
+      exportedAssets: [unimportedAsset],
+      acceptanceReport: baseReport,
+    }),
+    false,
+  );
+  // Any failed acceptance check -> false
+  assert.equal(
+    evaluateReadyForWin64Play({
+      compileSucceeded: true,
+      qaPassed: true,
+      ueImportSucceeded: true,
+      ueLevelSucceeded: true,
+      ueTestsSucceeded: true,
+      exportedAssets: [importedAsset],
+      acceptanceReport: {
+        ...baseReport,
+        summary: { ...baseReport.summary, passed: 15, failed: 1 },
+      },
+    }),
+    false,
+  );
 });
 
 

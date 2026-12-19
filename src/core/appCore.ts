@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildAcceptanceTestReport } from './acceptanceTest';
+import { buildAcceptanceTestReport, evaluateReadyForWin64Play } from './acceptanceTest';
 import {
   AIModelManager,
   selectOptimalModelsForHardware,
@@ -828,6 +828,16 @@ export class ApplicationCore {
       backups,
     );
 
+    const readyForWin64Play = evaluateReadyForWin64Play({
+      compileSucceeded,
+      qaPassed: qaReport.overallPassed,
+      ueImportSucceeded,
+      ueLevelSucceeded,
+      ueTestsSucceeded,
+      exportedAssets,
+      acceptanceReport,
+    });
+
     const trace: AutonomousBuildTrace = {
       projectSlug: spec.projectSlug,
       startedAt,
@@ -835,20 +845,19 @@ export class ApplicationCore {
       steps,
       phases,
       requirementParity: parity,
-      readyForWin64Play: compileSucceeded && qaReport.overallPassed && ueLevelSucceeded,
+      readyForWin64Play,
       createdAssets: exportedAssets,
       executionLogs,
       acceptanceReport,
-      finalSummary:
-        compileSucceeded && qaReport.overallPassed && ueLevelSucceeded
-          ? {
-              ar: 'تم إنشاء المشروع وبناؤه وتشغيل سكربتات UE5 واختباراته بنجاح.',
-              en: 'Project generated, built, imported, and verified natively inside Unreal Engine 5.',
-            }
-          : {
-              ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل وحفظ تقرير القبول الصادق (PASS/BLOCKED/NOT_RUN). المراحل التي تتطلب UE5 أو Blender على Windows موثّقة بوضوح.',
-              en: 'Complete Unreal Engine 5 project generated with honest acceptance report (PASS/BLOCKED/NOT_RUN). Stages requiring Windows UE5/Blender are clearly marked.',
-            },
+      finalSummary: readyForWin64Play
+        ? {
+            ar: 'تم إنشاء المشروع وبناؤه واستيراد الأصول وتشغيل سكربتات UE5 واختباراته بنجاح.',
+            en: 'Project generated, built, imported, and verified natively inside Unreal Engine 5.',
+          }
+        : {
+            ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل وحفظ تقرير القبول الصادق (PASS/BLOCKED/NOT_RUN). المراحل التي تتطلب UE5 أو Blender على Windows موثّقة بوضوح.',
+            en: 'Complete Unreal Engine 5 project generated with honest acceptance report (PASS/BLOCKED/NOT_RUN). Stages requiring Windows UE5/Blender are clearly marked.',
+          },
     };
 
     fs.writeFileSync(path.join(record.rootPath, 'pipeline_state.json'), JSON.stringify(trace, null, 2), 'utf8');
