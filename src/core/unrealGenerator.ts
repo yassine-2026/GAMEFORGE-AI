@@ -242,12 +242,22 @@ ${
     : ''
 }`;
 
+    const needsAiNav =
+      spec.requiredSubsystems.includes('AI') ||
+      spec.requiredSubsystems.includes('PoliceSystem');
+    const needsNatureProps =
+      spec.assets.some((a) => a.id === 'asset_nature_pack') ||
+      spec.environments.some((e) =>
+        e.features.some((f) => f.includes('Tree') || f.includes('Rock') || f.includes('Mountain')),
+      );
+
     // Real Unreal Engine 5 Editor Python Script using genuine unreal API classes
     const setupWorldPy = `"""
 GAMEFORGE AI - Unreal Engine 5 World Setup Script
 Executes inside UnrealEditor-Cmd.exe via PythonScriptPlugin.
-Uses official unreal.EditorLevelLibrary and unreal.EditorAssetLibrary APIs.
+Uses official unreal.EditorLevelLibrary, EditorActorSubsystem, and unreal.EditorAssetLibrary APIs.
 """
+import math
 import unreal
 
 LEVEL_PATH = "/Game/Maps/MainWorld"
@@ -255,6 +265,14 @@ LEVEL_PATH = "/Game/Maps/MainWorld"
 def ensure_directory(path: str):
     if not unreal.EditorAssetLibrary.does_directory_exist(path):
         unreal.EditorAssetLibrary.make_directory(path)
+
+def try_spawn(actor_subsystem, actor_class, location, rotation, label: str):
+    if actor_class is None:
+        return None
+    actor = actor_subsystem.spawn_actor_from_class(actor_class, location, rotation)
+    if actor:
+        actor.set_actor_label(label)
+    return actor
 
 def build_world():
     ensure_directory("/Game/Maps")
@@ -268,45 +286,116 @@ def build_world():
 
     actor_subsystem = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
 
-    # Spawn ground floor plane
-    floor = actor_subsystem.spawn_actor_from_class(
+    # Spawn solid ground floor plane (top face aligned at z=0.0 for clean PlayerStart/vehicle grounding)
+    floor = try_spawn(
+        actor_subsystem,
         unreal.StaticMeshActor,
-        unreal.Vector(0.0, 0.0, 0.0),
+        unreal.Vector(0.0, 0.0, -50.0),
         unreal.Rotator(0.0, 0.0, 0.0),
+        "ForgeGroundPlane",
     )
     if floor:
-        floor.set_actor_label("ForgeGroundPlane")
         cube_mesh = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cube.Cube")
         if cube_mesh:
             floor.static_mesh_component.set_static_mesh(cube_mesh)
-        floor.set_actor_scale3d(unreal.Vector(${spec.environments[0]?.scale === 'open_world' ? '400.0, 400.0, 1.0' : '120.0, 120.0, 1.0'}))
+        floor.static_mesh_component.set_collision_profile_name("BlockAll")
+        floor.set_actor_scale3d(unreal.Vector(${spec.environments[0]?.scale === 'open_world' ? '400.0, 400.0, 1.0' : '140.0, 140.0, 1.0'}))
 
-    # Spawn Directional Sun Light & Sky Atmosphere
-    sun = actor_subsystem.spawn_actor_from_class(
+    # Movable Directional Sun Light + SkyAtmosphere + SkyLight + VolumetricCloud + PostProcessVolume
+    sun = try_spawn(
+        actor_subsystem,
         unreal.DirectionalLight,
-        unreal.Vector(0.0, 0.0, 1000.0),
-        unreal.Rotator(-45.0, 30.0, 0.0),
+        unreal.Vector(0.0, 0.0, 1200.0),
+        unreal.Rotator(-42.0, 32.0, 0.0),
+        "ForgeDirectionalSun",
     )
-    if sun:
-        sun.set_actor_label("ForgeDirectionalSun")
+    if sun and sun.light_component:
+        try:
+            sun.light_component.set_mobility(unreal.ComponentMobility.MOVABLE)
+            sun.light_component.set_intensity(8.0)
+        except Exception:
+            pass
 
-    sky = actor_subsystem.spawn_actor_from_class(
+    try_spawn(
+        actor_subsystem,
         unreal.SkyAtmosphere,
         unreal.Vector(0.0, 0.0, 0.0),
         unreal.Rotator(0.0, 0.0, 0.0),
+        "ForgeSkyAtmosphere",
     )
-    if sky:
-        sky.set_actor_label("ForgeSkyAtmosphere")
+
+    sky_light = try_spawn(
+        actor_subsystem,
+        unreal.SkyLight,
+        unreal.Vector(0.0, 0.0, 800.0),
+        unreal.Rotator(0.0, 0.0, 0.0),
+        "ForgeSkyLight",
+    )
+    if sky_light and sky_light.light_component:
+        try:
+            sky_light.light_component.set_mobility(unreal.ComponentMobility.MOVABLE)
+            sky_light.light_component.set_editor_property("real_time_capture", True)
+        except Exception:
+            pass
+
+    try:
+        cloud_cls = getattr(unreal, "VolumetricCloud", None)
+        if cloud_cls is not None:
+            try_spawn(
+                actor_subsystem,
+                cloud_cls,
+                unreal.Vector(0.0, 0.0, 0.0),
+                unreal.Rotator(0.0, 0.0, 0.0),
+                "ForgeVolumetricCloud",
+            )
+    except Exception as exc:
+        unreal.log_warning(f"GAMEFORGE AI: VolumetricCloud optional spawn skipped ({exc}).")
+
+    pp_volume = try_spawn(
+        actor_subsystem,
+        unreal.PostProcessVolume,
+        unreal.Vector(0.0, 0.0, 0.0),
+        unreal.Rotator(0.0, 0.0, 0.0),
+        "ForgePostProcessVolume",
+    )
+    if pp_volume:
+        try:
+            pp_volume.set_editor_property("unbound", True)
+            settings = pp_volume.get_editor_property("settings")
+            if settings:
+                settings.set_editor_property("override_auto_exposure_min_brightness", True)
+                settings.set_editor_property("override_auto_exposure_max_brightness", True)
+                settings.set_editor_property("auto_exposure_min_brightness", 0.25)
+                settings.set_editor_property("auto_exposure_max_brightness", 2.0)
+                pp_volume.set_editor_property("settings", settings)
+        except Exception:
+            pass
 
     # Spawn PlayerStart at clear open elevation above ground
-    player_start = actor_subsystem.spawn_actor_from_class(
+    try_spawn(
+        actor_subsystem,
         unreal.PlayerStart,
         unreal.Vector(0.0, 0.0, 160.0),
         unreal.Rotator(0.0, 0.0, 0.0),
+        "ForgePlayerStart",
     )
-    if player_start:
-        player_start.set_actor_label("ForgePlayerStart")
 
+${
+  needsAiNav
+    ? `    # Spawn NavMeshBoundsVolume for AI navigation pathfinding
+    nav_cls = getattr(unreal, "NavMeshBoundsVolume", None)
+    nav_vol = try_spawn(
+        actor_subsystem,
+        nav_cls,
+        unreal.Vector(0.0, 0.0, 200.0),
+        unreal.Rotator(0.0, 0.0, 0.0),
+        "ForgeNavMeshBoundsVolume",
+    )
+    if nav_vol:
+        nav_vol.set_actor_scale3d(unreal.Vector(${spec.environments[0]?.scale === 'open_world' ? '360.0, 360.0, 24.0' : '120.0, 120.0, 16.0'}))
+`
+    : ''
+}
 ${
   spec.environments.some((e) => e.biome.includes('Urban'))
     ? `    # Construct modular urban block layout (prefer imported Blender FBX mesh)
@@ -339,11 +428,47 @@ ${
     : ''
 }
 ${
+  needsNatureProps
+    ? `    # Place imported Blender nature assets (trees & granite boulders) if present
+    tree_mesh = unreal.EditorAssetLibrary.load_asset("/Game/Meshes/SM_ForgePineTree.SM_ForgePineTree")
+    boulder_mesh = unreal.EditorAssetLibrary.load_asset("/Game/Meshes/SM_ForgeBoulder.SM_ForgeBoulder")
+    for n_idx in range(16):
+        n_angle = (n_idx / 16.0) * math.tau
+        n_radius = 4800.0 + (n_idx % 3) * 950.0
+        nx = math.cos(n_angle) * n_radius
+        ny = math.sin(n_angle) * n_radius
+        if tree_mesh:
+            t_actor = try_spawn(
+                actor_subsystem,
+                unreal.StaticMeshActor,
+                unreal.Vector(nx, ny, 0.0),
+                unreal.Rotator(0.0, (n_idx * 47.0) % 360.0, 0.0),
+                f"ForgePineTree_{n_idx}",
+            )
+            if t_actor:
+                t_actor.static_mesh_component.set_static_mesh(tree_mesh)
+                t_scale = 0.9 + (n_idx % 3) * 0.2
+                t_actor.set_actor_scale3d(unreal.Vector(t_scale, t_scale, t_scale))
+        if boulder_mesh and n_idx % 2 == 0:
+            b_actor = try_spawn(
+                actor_subsystem,
+                unreal.StaticMeshActor,
+                unreal.Vector(nx * 0.86, ny * 0.86, 0.0),
+                unreal.Rotator(0.0, (n_idx * 73.0) % 360.0, 0.0),
+                f"ForgeBoulder_{n_idx}",
+            )
+            if b_actor:
+                b_actor.static_mesh_component.set_static_mesh(boulder_mesh)
+                b_scale = 0.85 + (n_idx % 4) * 0.25
+                b_actor.set_actor_scale3d(unreal.Vector(b_scale, b_scale, b_scale))
+`
+    : ''
+}
+${
   spec.environments.some((e) => e.features.includes('ProceduralMountains'))
     ? `    # Procedural mountain ridge perimeter
     cone_mesh = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cone.Cone")
     for m_idx in range(12):
-        import math
         angle = (m_idx / 12.0) * math.tau
         radius = 12000.0
         peak = actor_subsystem.spawn_actor_from_class(
@@ -376,7 +501,7 @@ ${
     : ''
 }
 ${
-  spec.environments.some((e) => e.features.includes('WeatherAtmosphereFog'))
+  spec.environments.some((e) => e.features.includes('WeatherAtmosphereFog')) || spec.visualStyle === 'realistic'
     ? `    # Atmospheric exponential height fog
     fog = actor_subsystem.spawn_actor_from_class(
         unreal.ExponentialHeightFog,
@@ -391,7 +516,6 @@ ${
 ${
   spec.requiredSubsystems.includes('RaceSystem')
     ? `    # Place procedural race track, start/finish gate, ordered checkpoints, and player vehicle on grid
-    import math
     track_mesh = unreal.EditorAssetLibrary.load_asset("/Game/Meshes/SM_ForgeRaceTrack.SM_ForgeRaceTrack")
     if track_mesh:
         track_actor = actor_subsystem.spawn_actor_from_class(
@@ -594,14 +718,16 @@ Procedural Blender \`bpy\` scripts generate base geometric structures, vehicles,
         relativePath: `Content/Python/verify_level.py`,
         content: `"""
 GAMEFORGE AI - Unreal Engine 5 Level & Actor Verification Script
-Verifies MainWorld exists and contains required spawn/lighting actors.
-Writes Saved/Logs/level_verification.json with honest results.
+Verifies MainWorld exists and contains required spawn, lighting, ground floor, sky, post-process, and navmesh actors.
+Writes Saved/Logs/level_verification.json with honest results and exits non-zero if critical actors are missing.
 """
 import json
 import os
+import sys
 import unreal
 
 LEVEL_PATH = "/Game/Maps/MainWorld"
+REQUIRES_NAVMESH = ${needsAiNav ? 'True' : 'False'}
 
 def verify_level():
     exists = unreal.EditorAssetLibrary.does_asset_exist(LEVEL_PATH)
@@ -611,6 +737,10 @@ def verify_level():
         "hasPlayerStart": False,
         "hasDirectionalLight": False,
         "hasSkyAtmosphere": False,
+        "hasSkyLight": False,
+        "hasPostProcess": False,
+        "hasGroundFloor": False,
+        "hasNavMesh": not REQUIRES_NAVMESH,
         "actorCount": 0,
         "importedMeshCount": 0,
     }
@@ -622,12 +752,21 @@ def verify_level():
         result["actorCount"] = len(actors)
         for actor in actors:
             cls_name = actor.get_class().get_name()
+            label = actor.get_actor_label()
             if cls_name == "PlayerStart":
                 result["hasPlayerStart"] = True
             elif cls_name == "DirectionalLight":
                 result["hasDirectionalLight"] = True
             elif cls_name == "SkyAtmosphere":
                 result["hasSkyAtmosphere"] = True
+            elif cls_name == "SkyLight":
+                result["hasSkyLight"] = True
+            elif cls_name == "PostProcessVolume":
+                result["hasPostProcess"] = True
+            elif cls_name == "NavMeshBoundsVolume":
+                result["hasNavMesh"] = True
+            elif label == "ForgeGroundPlane":
+                result["hasGroundFloor"] = True
     if unreal.EditorAssetLibrary.does_directory_exist("/Game/Meshes"):
         result["importedMeshCount"] = len(unreal.EditorAssetLibrary.list_assets("/Game/Meshes", recursive=True))
 
@@ -637,8 +776,18 @@ def verify_level():
     with open(out_file, "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=2)
     unreal.log(f"GAMEFORGE_LEVEL_VERIFY: {json.dumps(result)}")
-    if not (result["levelExists"] and result["hasPlayerStart"]):
-        unreal.log_error("GAMEFORGE AI: Level verification failed (missing level or PlayerStart).")
+
+    critical_ok = (
+        result["levelExists"]
+        and result["hasPlayerStart"]
+        and result["hasDirectionalLight"]
+        and result["hasSkyLight"]
+        and result["hasGroundFloor"]
+        and result["hasNavMesh"]
+    )
+    if not critical_ok:
+        unreal.log_error("GAMEFORGE AI: Level verification failed (missing required world/lighting/spawn/navmesh actors).")
+        sys.exit(1)
 
 if __name__ == "__main__":
     verify_level()

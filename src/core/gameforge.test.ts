@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import { evaluateReadyForWin64Play } from './acceptanceTest';
 import {
   AIModelManager,
@@ -13,10 +14,15 @@ import {
   VERIFIED_OPEN_SOURCE_MODELS,
 } from './aiModelManager';
 import { ApplicationCore } from './appCore';
-import { AssetPipeline } from './assetPipeline';
+import { AssetPipeline, validateBlenderPythonScript } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
+import { BuildManager } from './buildManager';
 import { CodeGenerationEngine } from './codeGenerator';
-import { ErrorRepairEngine, MAX_REPAIR_ATTEMPTS } from './errorRepairEngine';
+import {
+  ErrorRepairEngine,
+  MAX_REPAIR_ATTEMPTS,
+  parseUbtCompilerErrors,
+} from './errorRepairEngine';
 import { ExportManager, findPackagedWin64Exe, validateSafeWindowsArg } from './exportManager';
 import {
   createInitialInstallerStages,
@@ -842,6 +848,15 @@ test('Controlled E2E Racing prompt builds RaceSystem, Chaos vehicle controls, tr
   }
 });
 
+async function waitFor(predicate: () => boolean, timeoutMs = 2000, intervalMs = 15): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition.`);
+}
+
 test('Origin security policy, installer duplicate-run lock, and cancellation work reliably', async () => {
   assert.equal(isTrustedOrigin('http://localhost:3000', 'localhost:3000'), true);
   assert.equal(isTrustedOrigin('http://127.0.0.1:3000', '127.0.0.1:3000'), true);
@@ -861,13 +876,379 @@ test('Origin security policy, installer duplicate-run lock, and cancellation wor
     const cancelled = core.cancelInstallerTask();
     assert.equal(cancelled.cancelled, true);
 
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(() => !core.getInstallerTaskSnapshot().running, 1500);
     const snap = core.getInstallerTaskSnapshot();
     assert.equal(snap.running, false);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('Origin security rejects cloud preview domains by default and always in desktop mode', () => {
+  const previewOrigins = [
+    'https://preview-abc.run.app',
+    'https://worker-xyz.googleusercontent.com',
+    'https://app-123.ai.studio',
+  ];
+  for (const origin of previewOrigins) {
+    assert.equal(isTrustedOrigin(origin, 'localhost:3000'), false);
+    assert.equal(
+      isTrustedOrigin(origin, 'localhost:3000', { allowCloudPreviewOrigins: true, isDesktopRuntime: true }),
+      false,
+    );
+    assert.equal(
+      isTrustedOrigin(origin, 'localhost:3000', { allowCloudPreviewOrigins: true, isDesktopRuntime: false }),
+      true,
+    );
+  }
+});
+
+test('Cooperative installer cancellation clears lock rapidly even when hardware probe stalls', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-abort-'));
+  try {
+    const core = new ApplicationCore(tempRoot);
+    core.updateInstallPaths({ ollamaEndpoint: 'http://127.0.0.1:59999' });
+    (core.hardwareDetector as unknown as {
+      detect: (dir: string, signal?: AbortSignal) => Promise<HardwareProfile>;
+    }).detect = (_dir, signal) =>
+      new Promise<HardwareProfile>((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), 5000);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+
+    const t0 = Date.now();
+    const started = core.startInstallerTask(true);
+    assert.equal(started.conflict, false);
+    const cancelled = core.cancelInstallerTask();
+    assert.equal(cancelled.cancelled, true);
+
+    await waitFor(() => !core.getInstallerTaskSnapshot().running, 500);
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 250, `Expected cooperative abort <250ms, took ${elapsed}ms`);
+    assert.equal(core.getInstallerTaskSnapshot().latestEvent?.status, 'cancelled');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('AIModelManager.unloadAllModels unloads all live /api/ps models and re-verifies', async () => {
+  let residentModels = ['qwen2.5:14b-instruct', 'qwen2.5-coder:14b'];
+  const unloadedRequests: string[] = [];
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString();
+    });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/ps') {
+        res.end(JSON.stringify({ models: residentModels.map((name) => ({ name })) }));
+        return;
+      }
+      if (req.url === '/api/tags') {
+        res.end(JSON.stringify({ models: residentModels.map((name) => ({ name, size: 1024 })) }));
+        return;
+      }
+      if (req.url === '/api/generate') {
+        const parsed = JSON.parse(body || '{}') as { model?: string; keep_alive?: number };
+        if (parsed.keep_alive === 0 && parsed.model) {
+          unloadedRequests.push(parsed.model);
+          residentModels = residentModels.filter((m) => m !== parsed.model);
+        }
+        res.end(JSON.stringify({ response: '', done: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const endpoint = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const mgr = new AIModelManager(endpoint);
+    const result = await mgr.unloadAllModels();
+    assert.deepEqual(result.unloadedModels.sort(), ['qwen2.5-coder:14b', 'qwen2.5:14b-instruct']);
+    assert.deepEqual(result.remainingModels, []);
+    assert.equal(unloadedRequests.length, 2);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('CodeGenerationEngine validates multi-file additionalSystems, wires controller, and rejects stub output', async () => {
+  const promptEngine = new PromptUnderstandingEngine();
+  const { specification: spec } = await promptEngine.analyzePrompt(
+    'Create a 3D tactical city game with stealth radar, missions, and HUD.',
+  );
+
+  let returnStub = false;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString();
+    });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/version') {
+        res.end(JSON.stringify({ version: '0.6.5-mock' }));
+        return;
+      }
+      if (req.url === '/api/tags') {
+        res.end(JSON.stringify({ models: [{ name: 'qwen2.5-coder:7b', size: 4_800_000_000, digest: 'sha256:code222' }] }));
+        return;
+      }
+      if (req.url === '/api/ps') {
+        res.end(JSON.stringify({ models: [] }));
+        return;
+      }
+      if (req.url === '/api/chat' || req.url === '/api/generate') {
+        const parsed = JSON.parse(body || '{}') as {
+          prompt?: string;
+          system?: string;
+          messages?: Array<{ role: string; content: string }>;
+        };
+        const sysMsg = parsed.system ?? parsed.messages?.find((m) => m.role === 'system')?.content ?? '';
+        const modMacro = `${spec.projectName.toUpperCase()}_API`;
+        let contentStr = '{}';
+        if (sysMsg.includes('Unreal Engine 5 C++ engineer')) {
+          const payload = returnStub
+            ? {
+                headerCode: `#pragma once\n// TODO: implement later`,
+                cppCode: `void Stub() {}`,
+              }
+            : {
+                headerCode: `#pragma once\n#include "CoreMinimal.h"\n#include "Components/ActorComponent.h"\n#include "ForgePromptGameplayExtension.generated.h"\n\nUCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent))\nclass ${modMacro} UForgePromptGameplayExtension : public UActorComponent\n{\n\tGENERATED_BODY()\npublic:\n\tUForgePromptGameplayExtension();\n\tvirtual void BeginPlay() override;\n};\n`,
+                cppCode: `#include "ForgePromptGameplayExtension.h"\n\nUForgePromptGameplayExtension::UForgePromptGameplayExtension() { PrimaryComponentTick.bCanEverTick = false; }\nvoid UForgePromptGameplayExtension::BeginPlay() { Super::BeginPlay(); }\n`,
+                additionalSystems: [
+                  {
+                    fileBase: 'ForgeStealthRadarComponent',
+                    headerCode: `#pragma once\n#include "CoreMinimal.h"\n#include "Components/ActorComponent.h"\n#include "ForgeStealthRadarComponent.generated.h"\n\nUCLASS(ClassGroup=(Custom))\nclass ${modMacro} UForgeStealthRadarComponent : public UActorComponent\n{\n\tGENERATED_BODY()\npublic:\n\tUForgeStealthRadarComponent();\n};\n`,
+                    cppCode: `#include "ForgeStealthRadarComponent.h"\n\nUForgeStealthRadarComponent::UForgeStealthRadarComponent() { PrimaryComponentTick.bCanEverTick = false; }\n`,
+                  },
+                ],
+              };
+          contentStr = JSON.stringify(payload);
+        }
+        res.end(
+          req.url === '/api/chat'
+            ? JSON.stringify({ message: { role: 'assistant', content: contentStr }, done: true })
+            : JSON.stringify({ response: contentStr, done: true }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const mgr = new AIModelManager(`http://127.0.0.1:${addr.port}`);
+
+  try {
+    const codeGen = new CodeGenerationEngine();
+    const okRes = await codeGen.generateSubsystemFiles(spec, {
+      modelManager: mgr,
+      coderModelTag: 'qwen2.5-coder:7b',
+      enforceSequentialSwap: false,
+    });
+    assert.equal(okRes.aiCalls[0]?.status, 'SUCCESS');
+    assert.ok(okRes.files.some((f) => f.relativePath.endsWith('Public/ForgeStealthRadarComponent.h')));
+    assert.ok(okRes.files.some((f) => f.relativePath.endsWith('Private/ForgeStealthRadarComponent.cpp')));
+    const pcCpp = okRes.files.find((f) => f.relativePath.endsWith('Private/ForgePlayerController.cpp'))?.content ?? '';
+    assert.ok(pcCpp.includes('#include "ForgePromptGameplayExtension.h"'));
+    assert.ok(pcCpp.includes('UForgePromptGameplayExtension'));
+
+    returnStub = true;
+    const stubRes = await codeGen.generateSubsystemFiles(spec, {
+      modelManager: mgr,
+      coderModelTag: 'qwen2.5-coder:7b',
+      enforceSequentialSwap: false,
+    });
+    assert.equal(stubRes.aiCalls[0]?.status, 'FAILED');
+    const stubPcCpp = stubRes.files.find((f) => f.relativePath.endsWith('Private/ForgePlayerController.cpp'))?.content ?? '';
+    assert.ok(!stubPcCpp.includes('ForgePromptGameplayExtension.h'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('UBT compiler error parser, AI line-excerpt repair, and Blender traceback repair work reliably', async () => {
+  const sampleUbtLog = [
+    `C:\\Projects\\Demo\\Source\\Demo\\Private\\ForgeHUDWidget.cpp(14): error C2065: 'MissingVar': undeclared identifier`,
+    `C:/Projects/Demo/Source/Demo/Public/ForgeHUDWidget.h(8): error: Unrecognized type 'UFakeType' - type must be a UCLASS`,
+    `ForgeVehiclePawn.cpp.obj : error LNK2019: unresolved external symbol "void __cdecl MissingHelper(void)"`,
+  ].join('\n');
+
+  const parsedByRepairEngine = parseUbtCompilerErrors(sampleUbtLog);
+  const parsedByBuildManager = new BuildManager().parseCompilerErrors(sampleUbtLog);
+  assert.equal(parsedByRepairEngine.length, 3);
+  assert.equal(parsedByBuildManager.length, 3);
+  assert.ok(parsedByRepairEngine.some((e) => e.line === 14 && e.filePath.includes('ForgeHUDWidget.cpp')));
+  assert.ok(parsedByRepairEngine.some((e) => e.message.includes('LNK2019')));
+
+  const spec = new PromptUnderstandingEngine().extractDeterministicSpecification('Create a 3D city driving game.');
+  const files = [
+    {
+      relativePath: `Source/${spec.projectName}/Private/ForgeHUDWidget.cpp`,
+      category: 'cpp_source' as const,
+      system: 'UI' as const,
+      content: `#include "ForgeHUDWidget.h"\nvoid UForgeHUDWidget::NativeConstruct() {\n  Super::NativeConstruct();\n  int x = MissingVar;\n}\n`,
+    },
+  ];
+  const qa = new AutoQAEngine().runVerification(spec, files, {
+    unrealEngineDetected: true,
+    compileCheckExecuted: true,
+    compileErrors: [parsedByRepairEngine[0]],
+  });
+
+  let sawLineExcerpt = false;
+  let repairedBlenderCalled = false;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c.toString();
+    });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/version') {
+        res.end(JSON.stringify({ version: '0.6.5-mock' }));
+        return;
+      }
+      if (req.url === '/api/tags') {
+        res.end(JSON.stringify({ models: [{ name: 'qwen2.5-coder:7b', size: 4_800_000_000, digest: 'sha256:code222' }] }));
+        return;
+      }
+      if (req.url === '/api/ps') {
+        res.end(JSON.stringify({ models: [] }));
+        return;
+      }
+      if (req.url === '/api/chat' || req.url === '/api/generate') {
+        const parsed = JSON.parse(body || '{}') as {
+          prompt?: string;
+          system?: string;
+          messages?: Array<{ role: string; content: string }>;
+        };
+        const sysMsg = parsed.system ?? parsed.messages?.find((m) => m.role === 'system')?.content ?? '';
+        const usrMsg = parsed.prompt ?? parsed.messages?.find((m) => m.role === 'user')?.content ?? '';
+        let contentStr = '{}';
+        if (sysMsg.includes('compiler repair')) {
+          if (usrMsg.includes('Error Context:')) {
+            sawLineExcerpt = true;
+          }
+          contentStr = JSON.stringify({
+            explanation: 'Initialize variable cleanly',
+            patchedContent: `#include "ForgeHUDWidget.h"\nvoid UForgeHUDWidget::NativeConstruct() {\n  Super::NativeConstruct();\n  int x = 0;\n}\n`,
+          });
+        } else if (sysMsg.includes('Blender 4.x')) {
+          repairedBlenderCalled = true;
+          contentStr = JSON.stringify({
+            explanation: 'Fix bpy import and export path',
+            patchedContent: `import bpy, os, sys\nbpy.ops.mesh.primitive_cube_add(size=1.0)\nbpy.ops.export_scene.fbx(filepath=os.path.join('./Exports', 'SM_Fixed.fbx'), use_selection=True)\n`,
+          });
+        }
+        res.end(
+          req.url === '/api/chat'
+            ? JSON.stringify({ message: { role: 'assistant', content: contentStr }, done: true })
+            : JSON.stringify({ response: contentStr, done: true }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const mgr = new AIModelManager(`http://127.0.0.1:${addr.port}`);
+
+  try {
+    const repairEngine = new ErrorRepairEngine();
+    const ubtRepair = await repairEngine.repairProjectWithAI(spec, files, qa, {
+      modelManager: mgr,
+      coderModelTag: 'qwen2.5-coder:7b',
+      enforceSequentialSwap: false,
+      ueVersion: '5.4',
+      buildOutputExcerpt: sampleUbtLog,
+    });
+    assert.equal(sawLineExcerpt, true);
+    assert.equal(ubtRepair.attempts.some((a) => a.resolved), true);
+    assert.ok(ubtRepair.files[0].content.includes('int x = 0;'));
+
+    const brokenBlenderFile = {
+      relativePath: 'Assets/BlenderScripts/generate_prompt_custom_prop.py',
+      category: 'blender_py' as const,
+      system: 'Core' as const,
+      content: 'import bpy\nraise RuntimeError("bad")\n',
+    };
+    const blenderRepair = await repairEngine.repairBlenderScriptWithAI(
+      spec,
+      brokenBlenderFile,
+      'Traceback (most recent call last): RuntimeError: bad',
+      {
+        modelManager: mgr,
+        coderModelTag: 'qwen2.5-coder:7b',
+        enforceSequentialSwap: false,
+      },
+    );
+    assert.equal(repairedBlenderCalled, true);
+    assert.equal(blenderRepair.repaired, true);
+    assert.ok(blenderRepair.file.content.includes('export_scene.fbx'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Generated Blender bpy and UE5 Python scripts pass Python ast.parse syntax validation', () => {
+  const promptEngine = new PromptUnderstandingEngine();
+  const spec = promptEngine.extractDeterministicSpecification(
+    'Create an open-world 3D city racing and police chase game with mountain trees, rocks, water, missions, and realistic weather.',
+  );
+  const ueFiles = new UnrealProjectGenerator().generateBaseProject(spec, '5.4');
+  const assetRes = new AssetPipeline().generateAssetScripts(spec);
+  const allPyFiles = [...ueFiles, ...assetRes.files].filter(
+    (f) => f.category === 'blender_py' || f.category === 'ue_python',
+  );
+  assert.ok(allPyFiles.length >= 6);
+
+  for (const f of allPyFiles) {
+    if (f.category === 'blender_py') {
+      const check = validateBlenderPythonScript(f.content);
+      assert.equal(check.valid, true, `${f.relativePath}: ${check.reason ?? ''}`);
+      assert.ok(f.content.includes('ShaderNodeTexNoise') || f.relativePath.includes('vehicle'));
+    }
+    execFileSync('python3', ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'], {
+      input: f.content,
+      encoding: 'utf8',
+    });
+  }
+
+  const setupWorld = ueFiles.find((f) => f.relativePath === 'Content/Python/setup_world.py')?.content ?? '';
+  const verifyLevel = ueFiles.find((f) => f.relativePath === 'Content/Python/verify_level.py')?.content ?? '';
+  assert.ok(setupWorld.includes('unreal.SkyLight'));
+  assert.ok(setupWorld.includes('unreal.PostProcessVolume'));
+  assert.ok(setupWorld.includes('NavMeshBoundsVolume'));
+  assert.ok(setupWorld.includes('ComponentMobility.MOVABLE'));
+  assert.ok(verifyLevel.includes('sys.exit(1)'));
+});
+
 
 
 

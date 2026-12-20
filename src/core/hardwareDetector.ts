@@ -30,13 +30,28 @@ function inferVendor(gpuName: string): GpuVendor {
   return 'Unknown';
 }
 
-async function probeGpu(): Promise<{ name: string; vendor: GpuVendor; vramGb: number; cuda: boolean }> {
+function createAbortError(message = 'Hardware detection aborted.'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
+async function probeGpu(
+  signal?: AbortSignal,
+): Promise<{ name: string; vendor: GpuVendor; vramGb: number; cuda: boolean }> {
+  throwIfAborted(signal);
   // 1. Try nvidia-smi first (works on both Windows & Linux with NVIDIA drivers)
   try {
     const { stdout } = await execFileAsync(
       'nvidia-smi',
       ['--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],
-      { timeout: 2500 },
+      { timeout: 2500, signal },
     );
     const firstLine = stdout.trim().split('\n')[0];
     if (firstLine) {
@@ -50,11 +65,13 @@ async function probeGpu(): Promise<{ name: string; vendor: GpuVendor; vramGb: nu
       };
     }
   } catch {
+    throwIfAborted(signal);
     // nvidia-smi not available
   }
 
   // 2. Windows PowerShell CIM query (no shell:true, safe execFile)
   if (process.platform === 'win32') {
+    throwIfAborted(signal);
     try {
       const { stdout } = await execFileAsync(
         'powershell.exe',
@@ -63,7 +80,7 @@ async function probeGpu(): Promise<{ name: string; vendor: GpuVendor; vramGb: nu
           '-Command',
           'Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM | ConvertTo-Json',
         ],
-        { timeout: 3500 },
+        { timeout: 3500, signal },
       );
       const parsed = JSON.parse(stdout) as { Name?: string; AdapterRAM?: number };
       const gpuName = parsed.Name ?? 'Windows Display Adapter';
@@ -78,14 +95,16 @@ async function probeGpu(): Promise<{ name: string; vendor: GpuVendor; vramGb: nu
         cuda: vendor === 'NVIDIA',
       };
     } catch {
+      throwIfAborted(signal);
       // Fallback below
     }
   }
 
   // 3. Linux lspci check if present
   if (process.platform === 'linux') {
+    throwIfAborted(signal);
     try {
-      const { stdout } = await execFileAsync('lspci', ['-mm'], { timeout: 2000 });
+      const { stdout } = await execFileAsync('lspci', ['-mm'], { timeout: 2000, signal });
       const vgaLine = stdout
         .split('\n')
         .find((l) => /VGA compatible controller|3D controller/i.test(l));
@@ -99,10 +118,12 @@ async function probeGpu(): Promise<{ name: string; vendor: GpuVendor; vramGb: nu
         };
       }
     } catch {
+      throwIfAborted(signal);
       // lspci not installed in container
     }
   }
 
+  throwIfAborted(signal);
   return {
     name: 'No Dedicated Hardware GPU Detected (CPU / Virtual Environment)',
     vendor: 'Unknown',
@@ -126,11 +147,13 @@ function probeDiskSpace(targetDir: string): { freeGb: number; totalGb: number } 
 }
 
 export class HardwareDetector {
-  async detect(workspaceDir = process.cwd()): Promise<HardwareProfile> {
+  async detect(workspaceDir = process.cwd(), signal?: AbortSignal): Promise<HardwareProfile> {
+    throwIfAborted(signal);
     const cpus = os.cpus();
     const totalRamGb = Number((os.totalmem() / 1024 ** 3).toFixed(1));
     const freeRamGb = Number((os.freemem() / 1024 ** 3).toFixed(1));
-    const gpu = await probeGpu();
+    const gpu = await probeGpu(signal);
+    throwIfAborted(signal);
     const disk = probeDiskSpace(workspaceDir);
     const recommendedTier = classifyTier(totalRamGb, gpu.vramGb);
 

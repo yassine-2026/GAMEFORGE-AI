@@ -469,6 +469,7 @@ export class MemoryAwareScheduler {
   async prepareForUnrealBuild(
     modelManager: AIModelManager,
     freeRamGbOverride?: number,
+    signal?: AbortSignal,
   ): Promise<{
     ok: boolean;
     unloadedModels: string[];
@@ -476,7 +477,7 @@ export class MemoryAwareScheduler {
     freeRamGb: number;
     reason: string;
   }> {
-    const unloadRes = await modelManager.unloadAllModels();
+    const unloadRes = await modelManager.unloadAllModels(undefined, signal);
     const freeRamGb =
       freeRamGbOverride ??
       (this.getFreeRamGb ? this.getFreeRamGb() : 0);
@@ -502,6 +503,31 @@ export class MemoryAwareScheduler {
   }
 }
 
+function createLinkedController(timeoutMs: number, externalSignal?: AbortSignal): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 export class AIModelManager {
   private endpoint: string;
 
@@ -517,18 +543,19 @@ export class AIModelManager {
     return this.endpoint;
   }
 
-  async getLoadedModels(): Promise<{
+  async getLoadedModels(signal?: AbortSignal): Promise<{
     reachable: boolean;
     models: string[];
     error?: string;
   }> {
+    if (signal?.aborted) {
+      return { reachable: false, models: [], error: 'Aborted' };
+    }
+    const { controller, cleanup } = createLinkedController(2500, signal);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
       const psRes = await fetch(`${this.endpoint}/api/ps`, {
         signal: controller.signal,
       });
-      clearTimeout(timer);
       if (!psRes.ok) {
         return {
           reachable: false,
@@ -549,17 +576,22 @@ export class AIModelManager {
         models: [],
         error: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      cleanup();
     }
   }
 
-  async checkStatus(): Promise<OllamaStatus> {
+  async checkStatus(signal?: AbortSignal): Promise<OllamaStatus> {
+    if (signal?.aborted) {
+      const abortErr = new Error('Ollama status check aborted.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    const { controller, cleanup } = createLinkedController(2500, signal);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
       const versionRes = await fetch(`${this.endpoint}/api/version`, {
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       if (!versionRes.ok) {
         return {
@@ -576,19 +608,32 @@ export class AIModelManager {
       }
 
       const versionJson = (await versionRes.json()) as { version?: string };
-      const tagsRes = await fetch(`${this.endpoint}/api/tags`);
-      const tagsJson = tagsRes.ok
-        ? ((await tagsRes.json()) as {
-            models?: Array<{
-              name: string;
-              size?: number;
-              digest?: string;
-              modified_at?: string;
-            }>;
-          })
-        : { models: [] };
+      const tagsLink = createLinkedController(2500, signal);
+      let tagsJson: {
+        models?: Array<{
+          name: string;
+          size?: number;
+          digest?: string;
+          modified_at?: string;
+        }>;
+      } = { models: [] };
+      try {
+        const tagsRes = await fetch(`${this.endpoint}/api/tags`, {
+          signal: tagsLink.controller.signal,
+        });
+        if (tagsRes.ok) {
+          tagsJson = (await tagsRes.json()) as typeof tagsJson;
+        }
+      } finally {
+        tagsLink.cleanup();
+      }
 
-      const psState = await this.getLoadedModels();
+      const psState = await this.getLoadedModels(signal);
+      if (signal?.aborted) {
+        const abortErr = new Error('Ollama status check aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const modelDetails: OllamaModelInventoryEntry[] = (
         tagsJson.models ?? []
       ).map((m) => ({
@@ -610,6 +655,11 @@ export class AIModelManager {
         error: null,
       };
     } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError' && signal?.aborted)) {
+        const abortErr = new Error('Ollama status check aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const message = err instanceof Error ? err.message : String(err);
       return {
         installed: false,
@@ -622,6 +672,8 @@ export class AIModelManager {
         loadedModels: [],
         error: `Ollama daemon unreachable at ${this.endpoint} (${message})`,
       };
+    } finally {
+      cleanup();
     }
   }
 
@@ -632,17 +684,21 @@ export class AIModelManager {
   async unloadModel(
     modelTag: string,
     maxVerifyPolls = 4,
+    signal?: AbortSignal,
   ): Promise<{ ok: boolean; stillLoaded: boolean; error?: string }> {
+    const { controller, cleanup } = createLinkedController(5000, signal);
     try {
       const res = await fetch(`${this.endpoint}/api/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           model: modelTag,
           prompt: '',
           keep_alive: 0,
         }),
       });
+      cleanup();
       if (!res.ok) {
         return {
           ok: false,
@@ -653,7 +709,10 @@ export class AIModelManager {
 
       const targetParsed = parseOllamaModelRef(modelTag);
       for (let attempt = 0; attempt < maxVerifyPolls; attempt += 1) {
-        const ps = await this.getLoadedModels();
+        if (signal?.aborted) {
+          return { ok: false, stillLoaded: true, error: 'Aborted during unload verification' };
+        }
+        const ps = await this.getLoadedModels(signal);
         if (!ps.reachable) {
           return {
             ok: false,
@@ -683,6 +742,7 @@ export class AIModelManager {
         error: `Model ${modelTag} still reported resident in /api/ps after unload attempts.`,
       };
     } catch (err) {
+      cleanup();
       return {
         ok: false,
         stillLoaded: true,
@@ -695,13 +755,16 @@ export class AIModelManager {
    * Queries live /api/ps and unloads all currently loaded models (except optional keepModelTag),
    * verifying completion via /api/ps.
    */
-  async unloadAllModels(keepModelTag?: string): Promise<{
+  async unloadAllModels(
+    keepModelTag?: string,
+    signal?: AbortSignal,
+  ): Promise<{
     ok: boolean;
     unloadedModels: string[];
     remainingModels: string[];
     error?: string;
   }> {
-    const ps = await this.getLoadedModels();
+    const ps = await this.getLoadedModels(signal);
     if (!ps.reachable) {
       // If Ollama daemon is offline, no models are occupying Ollama VRAM/RAM
       return {
@@ -718,6 +781,10 @@ export class AIModelManager {
       : null;
 
     for (const loaded of ps.models) {
+      if (signal?.aborted) {
+        remainingModels.push(loaded);
+        continue;
+      }
       const lp = parseOllamaModelRef(loaded);
       const shouldKeep = Boolean(
         keepParsed &&
@@ -727,11 +794,27 @@ export class AIModelManager {
       );
       if (shouldKeep) continue;
 
-      const res = await this.unloadModel(loaded);
+      const res = await this.unloadModel(loaded, 4, signal);
       if (res.ok) {
         unloadedModels.push(loaded);
       } else {
         remainingModels.push(loaded);
+      }
+    }
+
+    // Final re-check of /api/ps to guarantee no unrequested model remains resident
+    if (remainingModels.length === 0 && !signal?.aborted) {
+      const verifyPs = await this.getLoadedModels(signal);
+      if (verifyPs.reachable) {
+        for (const resident of verifyPs.models) {
+          const rp = parseOllamaModelRef(resident);
+          const isKept = Boolean(
+            keepParsed && rp && rp.name === keepParsed.name && rp.tag === keepParsed.tag,
+          );
+          if (!isKept) {
+            remainingModels.push(resident);
+          }
+        }
       }
     }
 
@@ -755,12 +838,22 @@ export class AIModelManager {
       numCtx?: number;
       enforceSequentialSwap?: boolean;
       formatJson?: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<{ ok: boolean; text: string; durationMs: number; error?: string }> {
     const started = Date.now();
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        text: '',
+        durationMs: 0,
+        error: 'Operation aborted.',
+      };
+    }
+
     const enforceSwap = options?.enforceSequentialSwap ?? true;
     if (enforceSwap) {
-      const unloadRes = await this.unloadAllModels(modelTag);
+      const unloadRes = await this.unloadAllModels(modelTag, options?.signal);
       if (!unloadRes.ok) {
         return {
           ok: false,
@@ -771,10 +864,12 @@ export class AIModelManager {
       }
     }
 
+    const { controller, cleanup } = createLinkedController(120_000, options?.signal);
     try {
       const response = await fetch(`${this.endpoint}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           model: modelTag,
           stream: false,
@@ -817,6 +912,8 @@ export class AIModelManager {
         durationMs: Date.now() - started,
         error: `Local Ollama inference failed: ${message}`,
       };
+    } finally {
+      cleanup();
     }
   }
 }

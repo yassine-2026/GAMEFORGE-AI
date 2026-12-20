@@ -60,6 +60,29 @@ function assertNotAborted(signal?: AbortSignal): void {
   }
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 function create17PipelineSteps(): PipelineStepRecord[] {
   const now = new Date().toISOString();
   const defs: Array<{ key: string; ar: string; en: string }> = [
@@ -277,16 +300,26 @@ export class ApplicationCore {
       const stages = createInitialInstallerStages();
 
       emit(1, 'os_check', 'Probing Windows/Linux host hardware...');
-      const hw = await this.hardwareDetector.detect(this.projectManager.getProjectsRoot());
+      const hw = await raceWithAbort(
+        this.hardwareDetector.detect(this.projectManager.getProjectsRoot(), options?.signal),
+        options?.signal,
+      );
       assertNotAborted(options?.signal);
 
       emit(8, 'hardware_tier', 'Detecting Ollama daemon & toolchain...');
-      const ollama = await this.modelManager.checkStatus();
+      const ollama = await raceWithAbort(
+        this.modelManager.checkStatus(options?.signal),
+        options?.signal,
+      );
       assertNotAborted(options?.signal);
 
-      const toolchain = await this.buildManager.detectToolchain(
-        this.installPaths.unrealEnginePath,
-        this.installPaths.blenderPath,
+      const toolchain = await raceWithAbort(
+        this.buildManager.detectToolchain(
+          this.installPaths.unrealEnginePath,
+          this.installPaths.blenderPath,
+          options?.signal,
+        ),
+        options?.signal,
       );
       assertNotAborted(options?.signal);
 
@@ -613,6 +646,7 @@ export class ApplicationCore {
     this.latestInstallerResult = null;
 
     const emitAndBroadcast = (ev: InstallerProgressEvent) => {
+      if (this.activeInstallerRunId !== runId) return;
       this.latestInstallerEvent = ev;
       for (const listener of this.installerSubscribers) {
         try {
@@ -629,6 +663,7 @@ export class ApplicationCore {
       onProgress: emitAndBroadcast,
     })
       .then((res) => {
+        if (this.activeInstallerRunId !== runId || controller.signal.aborted) return;
         this.latestInstallerResult = res;
         emitAndBroadcast({
           runId,
@@ -775,27 +810,38 @@ export class ApplicationCore {
 
     try {
       assertNotAborted(params.signal);
-      const hw = await this.hardwareDetector.detect(this.projectManager.getProjectsRoot());
+      const hw = await raceWithAbort(
+        this.hardwareDetector.detect(this.projectManager.getProjectsRoot(), params.signal),
+        params.signal,
+      );
       const scheduler = new MemoryAwareScheduler(hw, {
         getFreeRamGb: () => Number((os.freemem() / 1024 ** 3).toFixed(1)),
       });
       const modelPair = selectOptimalModelsForHardware(hw, Boolean(params.economyMode));
-      const toolchain = await this.buildManager.detectToolchain(
-        this.installPaths.unrealEnginePath,
-        this.installPaths.blenderPath,
+      const toolchain = await raceWithAbort(
+        this.buildManager.detectToolchain(
+          this.installPaths.unrealEnginePath,
+          this.installPaths.blenderPath,
+          params.signal,
+        ),
+        params.signal,
       );
       log(`Host detected: ${hw.osPlatform} ${hw.osArch}, RAM ${hw.freeRamGb}/${hw.totalRamGb}GB, GPU ${hw.gpuName}, UE5=${toolchain.unrealVersion ?? 'not found'}, Blender=${toolchain.blenderFound ? toolchain.blenderVersion : 'not found'}`);
 
       // PHASE 1 — ANALYZE
       updatePhase('ANALYZE', 'running', 'Analyzing prompt & extracting requirements...');
       assertNotAborted(params.signal);
-      const analysis = await this.promptEngine.analyzePrompt(params.prompt, {
-        modelManager: this.modelManager,
-        plannerModelTag: modelPair.planner.ollamaTag,
-        enforceSequentialSwap: modelPair.enforceSequentialSwap,
-        clarifications: params.clarifications,
-        customProjectName: params.customProjectName,
-      });
+      const analysis = await raceWithAbort(
+        this.promptEngine.analyzePrompt(params.prompt, {
+          modelManager: this.modelManager,
+          plannerModelTag: modelPair.planner.ollamaTag,
+          enforceSequentialSwap: modelPair.enforceSequentialSwap,
+          clarifications: params.clarifications,
+          customProjectName: params.customProjectName,
+          signal: params.signal,
+        }),
+        params.signal,
+      );
       if (analysis.aiCall) {
         aiCalls.push(analysis.aiCall);
         log(`Planner AI (${analysis.aiCall.modelTag}): ${analysis.aiCall.status}${analysis.aiCall.error ? ` — ${analysis.aiCall.error}` : ''}`);
@@ -844,11 +890,15 @@ export class ApplicationCore {
       // PHASE 6 — GAMEPLAY C++ Subsystems (+ local Qwen2.5-Coder extension class)
       assertNotAborted(params.signal);
       updatePhase('GAMEPLAY', 'running', 'Generating UE5 C++ gameplay subsystems & AI prompt extension...');
-      const codeResult = await this.codeGenerator.generateSubsystemFiles(spec, {
-        modelManager: this.modelManager,
-        coderModelTag: modelPair.coder.ollamaTag,
-        enforceSequentialSwap: modelPair.enforceSequentialSwap,
-      });
+      const codeResult = await raceWithAbort(
+        this.codeGenerator.generateSubsystemFiles(spec, {
+          modelManager: this.modelManager,
+          coderModelTag: modelPair.coder.ollamaTag,
+          enforceSequentialSwap: modelPair.enforceSequentialSwap,
+          signal: params.signal,
+        }),
+        params.signal,
+      );
       aiCalls.push(...codeResult.aiCalls);
       for (const c of codeResult.aiCalls) {
         log(`Coder AI [${c.task}]: ${c.status}${c.error ? ` — ${c.error}` : ''}`);
@@ -857,11 +907,15 @@ export class ApplicationCore {
 
       // Prepare Blender & UE5 Python scripts (+ optional AI custom prop bpy script)
       assertNotAborted(params.signal);
-      const assetResult = await this.assetPipeline.generateAssetScriptsAsync(spec, {
-        modelManager: this.modelManager,
-        coderModelTag: modelPair.coder.ollamaTag,
-        enforceSequentialSwap: modelPair.enforceSequentialSwap,
-      });
+      const assetResult = await raceWithAbort(
+        this.assetPipeline.generateAssetScriptsAsync(spec, {
+          modelManager: this.modelManager,
+          coderModelTag: modelPair.coder.ollamaTag,
+          enforceSequentialSwap: modelPair.enforceSequentialSwap,
+          signal: params.signal,
+        }),
+        params.signal,
+      );
       if (assetResult.aiCall) {
         aiCalls.push(assetResult.aiCall);
         log(`Asset Coder AI [${assetResult.aiCall.task}]: ${assetResult.aiCall.status}${assetResult.aiCall.error ? ` — ${assetResult.aiCall.error}` : ''}`);
@@ -884,11 +938,16 @@ export class ApplicationCore {
       if (!qaReport.overallPassed) {
         repairAttempted = true;
         updateStep(10, 'warning', `Detected ${qaReport.failedChecks.length} static issue(s)`);
-        const repaired = await this.errorRepair.repairProjectWithAI(spec, allFiles, qaReport, {
-          modelManager: this.modelManager,
-          coderModelTag: modelPair.coder.ollamaTag,
-          enforceSequentialSwap: modelPair.enforceSequentialSwap,
-        });
+        const repaired = await raceWithAbort(
+          this.errorRepair.repairProjectWithAI(spec, allFiles, qaReport, {
+            modelManager: this.modelManager,
+            coderModelTag: modelPair.coder.ollamaTag,
+            enforceSequentialSwap: modelPair.enforceSequentialSwap,
+            ueVersion: toolchain.unrealVersion,
+            signal: params.signal,
+          }),
+          params.signal,
+        );
         allFiles = repaired.files;
         qaReport = repaired.report;
         backups = repaired.backups;
@@ -916,7 +975,7 @@ export class ApplicationCore {
         backups,
       );
 
-      // PHASE 4 — ASSETS (real Blender headless execution with memory scheduling)
+      // PHASE 4 — ASSETS (real Blender headless execution with memory scheduling & AI repair retry)
       assertNotAborted(params.signal);
       let blenderExecuted = false;
       let blenderSucceeded = false;
@@ -924,7 +983,7 @@ export class ApplicationCore {
       const blenderScripts = allFiles.filter((f) => f.category === 'blender_py');
       const exportsDir = path.join(record.rootPath, 'Assets', 'Exports');
       if (toolchain.blenderFound && toolchain.blenderPath && blenderScripts.length > 0) {
-        await this.modelManager.unloadAllModels();
+        await this.modelManager.unloadAllModels(undefined, params.signal);
         const blenderFreeGb = Number((os.freemem() / 1024 ** 3).toFixed(1));
         const blenderMem = scheduler.canScheduleHeavyTask('blender', blenderFreeGb);
         if (!blenderMem.allowed) {
@@ -939,15 +998,53 @@ export class ApplicationCore {
               assertNotAborted(params.signal);
               const scriptAbs = path.join(record.rootPath, bScript.relativePath);
               log(`Running Blender script: ${bScript.relativePath}`);
-              const res = await this.buildManager.runBlenderScript(
+              let res = await this.buildManager.runBlenderScript(
                 toolchain.blenderPath,
                 scriptAbs,
                 exportsDir,
                 params.signal,
               );
               if (!res.success) {
-                okAll = false;
                 log(`Blender script failed (${bScript.relativePath}): ${res.output.slice(0, 300)}`);
+                // Attempt bounded local AI Blender bpy traceback repair & single re-run
+                const repairedBlender = await raceWithAbort(
+                  this.errorRepair.repairBlenderScriptWithAI(spec, bScript, res.output, {
+                    modelManager: this.modelManager,
+                    coderModelTag: modelPair.coder.ollamaTag,
+                    enforceSequentialSwap: modelPair.enforceSequentialSwap,
+                    signal: params.signal,
+                  }),
+                  params.signal,
+                );
+                if (repairedBlender.aiCall) {
+                  aiCalls.push(repairedBlender.aiCall);
+                }
+                if (repairedBlender.repaired && repairedBlender.backup) {
+                  backups = [...backups, repairedBlender.backup];
+                  allFiles = allFiles.map((f) =>
+                    f.relativePath === bScript.relativePath ? repairedBlender.file : f,
+                  );
+                  record = this.projectManager.saveGeneratedProject(
+                    spec,
+                    plan,
+                    allFiles,
+                    qaReport,
+                    executionLogs.join('\n'),
+                    backups,
+                  );
+                  await this.modelManager.unloadAllModels(undefined, params.signal);
+                  log(`Retrying repaired Blender script: ${bScript.relativePath}`);
+                  res = await this.buildManager.runBlenderScript(
+                    toolchain.blenderPath,
+                    scriptAbs,
+                    exportsDir,
+                    params.signal,
+                  );
+                }
+              }
+              if (!res.success) {
+                okAll = false;
+                log(`Blender script remained failing (${bScript.relativePath}): ${res.output.slice(0, 300)}`);
               }
             }
           } finally {
@@ -970,7 +1067,7 @@ export class ApplicationCore {
       }
 
       // Unload active local Ollama models & verify via /api/ps before heavy UE5 compilation
-      const memPrep = await scheduler.prepareForUnrealBuild(this.modelManager);
+      const memPrep = await scheduler.prepareForUnrealBuild(this.modelManager, undefined, params.signal);
       if (memPrep.unloadedModels.length > 0) {
         log(`Unloaded local AI models before UE5 build: ${memPrep.unloadedModels.join(', ')}`);
       }
@@ -978,12 +1075,13 @@ export class ApplicationCore {
         log(`Memory warning prior to UBT: ${memPrep.reason ?? 'models still loaded or low free RAM'}`);
       }
 
-      // PHASE 7 — BUILD (real UnrealBuildTool + AI compiler-error repair & rebuild loop)
+      // PHASE 7 — BUILD (real UnrealBuildTool + bounded multi-round AI compiler-error repair & rebuild loop)
       assertNotAborted(params.signal);
       let ubtExecuted = false;
       let compileSucceeded = false;
       let rebuildExecuted = false;
       let rebuildSucceeded = false;
+      const MAX_UBT_REPAIR_ROUNDS = 3;
       const uprojectPath = path.join(record.rootPath, `${spec.projectName}.uproject`);
       if (toolchain.unrealEngineFound) {
         const ubtFreeGb = Number((os.freemem() / 1024 ** 3).toFixed(1));
@@ -1032,66 +1130,104 @@ export class ApplicationCore {
             assetLimitations: assetResult.limitations,
           });
 
-          if (!buildRes.success) {
-            log(`UBT error output: ${buildRes.output.slice(0, 400)}`);
+          let round = 0;
+          let currentBuildRes = buildRes;
+          while (!currentBuildRes.success && round < MAX_UBT_REPAIR_ROUNDS) {
+            assertNotAborted(params.signal);
+            round += 1;
+            log(`UBT round ${round}/${MAX_UBT_REPAIR_ROUNDS} error output: ${currentBuildRes.output.slice(0, 400)}`);
             repairAttempted = true;
-            updatePhase('REPAIR', 'running', 'Attempting Qwen2.5-Coder compiler error repair...');
-            const repairedUbt = await this.errorRepair.repairProjectWithAI(spec, allFiles, qaReport, {
-              modelManager: this.modelManager,
-              coderModelTag: modelPair.coder.ollamaTag,
-              enforceSequentialSwap: modelPair.enforceSequentialSwap,
-            });
+            updatePhase(
+              'REPAIR',
+              'running',
+              `AI compiler repair round ${round}/${MAX_UBT_REPAIR_ROUNDS} (${currentBuildRes.parsedErrors.length} error(s))...`,
+            );
+            const repairedUbt = await raceWithAbort(
+              this.errorRepair.repairProjectWithAI(spec, allFiles, qaReport, {
+                modelManager: this.modelManager,
+                coderModelTag: modelPair.coder.ollamaTag,
+                enforceSequentialSwap: modelPair.enforceSequentialSwap,
+                ueVersion: toolchain.unrealVersion,
+                buildOutputExcerpt: currentBuildRes.output,
+                signal: params.signal,
+              }),
+              params.signal,
+            );
             allFiles = repairedUbt.files;
             qaReport = repairedUbt.report;
             backups = [...backups, ...repairedUbt.backups];
             aiCalls.push(...repairedUbt.aiCalls);
 
-            if (repairedUbt.attempts.some((a) => a.resolved)) {
-              repairResolved = true;
-              this.projectManager.saveGeneratedProject(
-                spec,
-                plan,
-                allFiles,
-                qaReport,
-                executionLogs.join('\n'),
-                backups,
-              );
-              await scheduler.prepareForUnrealBuild(this.modelManager);
-              scheduler.beginHeavyTask('ubt');
-              try {
-                const rebuildRes = await this.buildManager.runUnrealBuild(
-                  uprojectPath,
-                  spec.projectName,
-                  toolchain,
-                  params.signal,
-                );
-                rebuildExecuted = true;
-                rebuildSucceeded = rebuildRes.success;
-                compileSucceeded = rebuildRes.success;
-                updateStep(
-                  11,
-                  rebuildRes.success ? 'completed' : 'failed',
-                  `AUTO FIX applied ${repairedUbt.attempts.length} AI repair(s)`,
-                );
-                updateStep(
-                  12,
-                  rebuildRes.success ? 'completed' : 'failed',
-                  rebuildRes.success ? 'Rebuild after AI repair succeeded' : 'Rebuild failed after repair',
-                );
-                updatePhase(
-                  'REPAIR',
-                  rebuildRes.success ? 'completed' : 'failed',
-                  rebuildRes.success ? 'AI repair & rebuild succeeded' : 'AI repair applied, rebuild still failing',
-                );
-                updatePhase(
-                  'BUILD',
-                  rebuildRes.success ? 'completed' : 'failed',
-                  rebuildRes.success ? 'UBT rebuild succeeded after AUTO FIX' : 'UBT rebuild failed',
-                );
-              } finally {
-                scheduler.endHeavyTask('ubt');
-              }
+            const appliedAny = repairedUbt.attempts.some((a) => a.resolved);
+            if (!appliedAny) {
+              log(`No actionable C++ patch produced on repair round ${round}; stopping UBT loop.`);
+              break;
             }
+
+            record = this.projectManager.saveGeneratedProject(
+              spec,
+              plan,
+              allFiles,
+              qaReport,
+              executionLogs.join('\n'),
+              backups,
+            );
+            await scheduler.prepareForUnrealBuild(this.modelManager, undefined, params.signal);
+            scheduler.beginHeavyTask('ubt');
+            let rebuildRes;
+            try {
+              rebuildRes = await this.buildManager.runUnrealBuild(
+                uprojectPath,
+                spec.projectName,
+                toolchain,
+                params.signal,
+              );
+            } finally {
+              scheduler.endHeavyTask('ubt');
+            }
+
+            rebuildExecuted = true;
+            rebuildSucceeded = rebuildRes.success;
+            compileSucceeded = rebuildRes.success;
+            currentBuildRes = rebuildRes;
+
+            qaReport = this.autoQA.runVerification(spec, allFiles, {
+              unrealEngineDetected: true,
+              compileCheckExecuted: rebuildRes.executed,
+              compileErrors: rebuildRes.parsedErrors,
+              repairedErrors: qaReport.repairedErrors,
+              assetLimitations: assetResult.limitations,
+            });
+
+            if (rebuildRes.success) {
+              repairResolved = true;
+            }
+            updateStep(
+              11,
+              rebuildRes.success ? 'completed' : 'failed',
+              `AUTO FIX round ${round}/${MAX_UBT_REPAIR_ROUNDS} applied ${repairedUbt.attempts.length} AI repair(s)`,
+            );
+            updateStep(
+              12,
+              rebuildRes.success ? 'completed' : 'failed',
+              rebuildRes.success
+                ? `Rebuild succeeded on repair round ${round}`
+                : `Rebuild failed after round ${round} (${rebuildRes.parsedErrors.length} error(s))`,
+            );
+            updatePhase(
+              'REPAIR',
+              rebuildRes.success ? 'completed' : round < MAX_UBT_REPAIR_ROUNDS ? 'running' : 'failed',
+              rebuildRes.success
+                ? `AI repair & rebuild succeeded on round ${round}`
+                : `Round ${round} rebuild failed (${rebuildRes.parsedErrors.length} error(s))`,
+            );
+            updatePhase(
+              'BUILD',
+              rebuildRes.success ? 'completed' : 'failed',
+              rebuildRes.success
+                ? `UBT rebuild succeeded after AUTO FIX round ${round}`
+                : `UBT rebuild failed (${rebuildRes.parsedErrors.length} parsed error(s))`,
+            );
           }
         }
       } else {
@@ -1153,7 +1289,10 @@ export class ApplicationCore {
         ueTestsSucceeded = testRes.success;
       }
 
-      const ollamaStatus = await this.modelManager.checkStatus();
+      const ollamaStatus = await raceWithAbort(
+        this.modelManager.checkStatus(params.signal),
+        params.signal,
+      );
       const acceptanceReport = buildAcceptanceTestReport({
         spec,
         files: allFiles,
@@ -1366,6 +1505,7 @@ export class ApplicationCore {
     this.latestProjectResult = null;
 
     const emitAndBroadcast = (ev: ProjectGenerationProgressEvent) => {
+      if (this.activeProjectRunId !== runId) return;
       this.latestProjectEvent = ev;
       for (const listener of this.projectSubscribers) {
         try {
@@ -1383,6 +1523,7 @@ export class ApplicationCore {
       onProgress: emitAndBroadcast,
     })
       .then((res) => {
+        if (this.activeProjectRunId !== runId || controller.signal.aborted) return;
         this.latestProjectResult = res;
         const prev = this.latestProjectEvent;
         emitAndBroadcast({

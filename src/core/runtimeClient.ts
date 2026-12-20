@@ -7,7 +7,7 @@ import {
 import { AssetPipeline } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
 import { CodeGenerationEngine } from './codeGenerator';
-import { ErrorRepairEngine } from './errorRepairEngine';
+import { ErrorRepairEngine, parseUbtCompilerErrors } from './errorRepairEngine';
 import { GamePlanningEngine } from './planningEngine';
 import { PromptUnderstandingEngine, type PromptClarificationAnswers } from './promptEngine';
 import { evaluateSystemReadiness, isCompatibleUeVersion } from './readiness';
@@ -48,6 +48,28 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
     throw new Error('Tauri IPC bridge unavailable.');
   }
   return window.__TAURI_INTERNALS__.invoke<T>(cmd, args);
+}
+
+async function unloadAllResidentOllamaModels(
+  endpoint: string,
+  logFn: (msg: string) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const modelMgr = new AIModelManager(endpoint);
+  const res = await modelMgr.unloadAllModels(undefined, signal);
+  if (res.unloadedModels.length > 0) {
+    logFn(`Unloaded resident Ollama models via /api/ps: ${res.unloadedModels.join(', ')}`);
+  }
+  for (const leftover of res.remainingModels) {
+    await tauriInvoke('unload_ollama_model', { modelTag: leftover }).catch(() => undefined);
+  }
+  if (res.remainingModels.length > 0) {
+    const liveCheck = await tauriInvoke<RustOllamaStatus>('check_ollama_status', { endpoint }).catch(() => null);
+    if (liveCheck?.active_loaded_model) {
+      await tauriInvoke('unload_ollama_model', { modelTag: liveCheck.active_loaded_model }).catch(() => undefined);
+    }
+    logFn(`Ollama /api/ps remaining models checked after fallback unload: ${res.remainingModels.join(', ')}`);
+  }
 }
 
 interface RustHardwareSnapshot {
@@ -851,6 +873,7 @@ export async function generateGameProjectFlow(params: {
     modelManager: ollama.running ? new AIModelManager(ollama.endpoint) : undefined,
     plannerModelTag: pair.planner.ollamaTag,
     enforceSequentialSwap: pair.enforceSequentialSwap,
+    signal,
   });
   if (analysis.aiCall) aiCalls.push(analysis.aiCall);
   const spec = analysis.specification;
@@ -895,12 +918,14 @@ export async function generateGameProjectFlow(params: {
     modelManager: desktopAiMgr,
     coderModelTag: pair.coder.ollamaTag,
     enforceSequentialSwap: pair.enforceSequentialSwap,
+    signal,
   });
   aiCalls.push(...codeResult.aiCalls);
   const assetResult = await new AssetPipeline().generateAssetScriptsAsync(spec, {
     modelManager: desktopAiMgr,
     coderModelTag: pair.coder.ollamaTag,
     enforceSequentialSwap: pair.enforceSequentialSwap,
+    signal,
   });
   if (assetResult.aiCall) aiCalls.push(assetResult.aiCall);
   let allFiles = [...baseFiles, ...codeResult.files, ...assetResult.files];
@@ -910,6 +935,7 @@ export async function generateGameProjectFlow(params: {
   // PHASE 8: Static AutoQA + AUTO FIX before persisting
   updatePhase('REPAIR', 'running', 'Running AutoQA structural & UHT checks...');
   const qa = new AutoQAEngine();
+  const errorRepairEngine = new ErrorRepairEngine();
   let qaReport = qa.runVerification(spec, allFiles, {
     unrealEngineDetected: toolchain.unreal_found,
     compileCheckExecuted: false,
@@ -919,37 +945,43 @@ export async function generateGameProjectFlow(params: {
   let repairResolved = false;
   if (!qaReport.overallPassed) {
     repairAttempted = true;
-    const repaired = new ErrorRepairEngine().repairProject(
-      spec,
-      allFiles,
-      qaReport,
-      codeResult.usedLocalModel ?? 'deterministic-repair-engine',
-    );
+    const repaired = await errorRepairEngine.repairProjectWithAI(spec, allFiles, qaReport, {
+      modelManager: desktopAiMgr,
+      coderModelTag: pair.coder.ollamaTag,
+      enforceSequentialSwap: pair.enforceSequentialSwap,
+      ueVersion: toolchain.preferred_unreal?.version ?? null,
+      signal,
+    });
     allFiles = repaired.files;
     qaReport = repaired.report;
+    aiCalls.push(...repaired.aiCalls);
     repairResolved = qaReport.overallPassed;
     updatePhase('REPAIR', qaReport.overallPassed ? 'completed' : 'failed', `AUTO FIX ran ${repaired.attempts.length} patch(es)`);
   } else {
     updatePhase('REPAIR', 'skipped', 'Zero structural defects required repair');
   }
 
-  const projectRoot = await tauriInvoke<string>('write_project_files', {
-    projectSlug: spec.projectSlug,
-    files: [
-      ...allFiles.map((f) => ({ relative_path: f.relativePath, content: f.content })),
-      { relative_path: 'game_specification.json', content: JSON.stringify(spec, null, 2) },
-      { relative_path: 'execution_plan.json', content: JSON.stringify(plan, null, 2) },
-      { relative_path: 'qa/qa_report.json', content: JSON.stringify(qaReport, null, 2) },
-    ],
-  });
+  const writeDesktopProject = async (): Promise<string> =>
+    tauriInvoke<string>('write_project_files', {
+      projectSlug: spec.projectSlug,
+      files: [
+        ...allFiles.map((f) => ({ relative_path: f.relativePath, content: f.content })),
+        { relative_path: 'game_specification.json', content: JSON.stringify(spec, null, 2) },
+        { relative_path: 'execution_plan.json', content: JSON.stringify(plan, null, 2) },
+        { relative_path: 'qa/qa_report.json', content: JSON.stringify(qaReport, null, 2) },
+      ],
+    });
+
+  const projectRoot = await writeDesktopProject();
   log(`Project written to ${projectRoot} (${allFiles.length} files).`);
   if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
 
-  // PHASE 4: ASSETS (real Blender headless execution if installed)
+  // PHASE 4: ASSETS (real Blender headless execution + AI traceback repair if installed)
   let blenderExecuted = false;
   let blenderSucceeded = false;
   const blenderScripts = allFiles.filter((f) => f.category === 'blender_py');
   if (toolchain.blender_found && toolchain.blender_path && blenderScripts.length > 0) {
+    await unloadAllResidentOllamaModels(ollama.endpoint, log, signal);
     updatePhase('ASSETS', 'running', `Executing ${blenderScripts.length} Blender headless script(s)...`);
     blenderExecuted = true;
     let okAll = true;
@@ -957,13 +989,43 @@ export async function generateGameProjectFlow(params: {
       if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
       log(`Running Blender script: ${bScript.relativePath}`);
       try {
-        const res = await tauriInvoke<RustCommandOutput>('run_blender_script', {
+        let res = await tauriInvoke<RustCommandOutput>('run_blender_script', {
           blenderPath: toolchain.blender_path,
           projectRoot,
           scriptRelPath: bScript.relativePath,
           exportRelDir: 'Assets/Exports',
         });
-        if (!res.success) {
+        if (!res.success || res.exit_code !== 0) {
+          const blenderOutput = [res.stderr, res.stdout].filter(Boolean).join('\n');
+          log(`Blender exited ${res.exit_code}: ${blenderOutput.slice(0, 300)}`);
+          const repairedBlender = await errorRepairEngine.repairBlenderScriptWithAI(
+            spec,
+            bScript,
+            blenderOutput,
+            {
+              modelManager: desktopAiMgr,
+              coderModelTag: pair.coder.ollamaTag,
+              enforceSequentialSwap: pair.enforceSequentialSwap,
+              signal,
+            },
+          );
+          if (repairedBlender.aiCall) aiCalls.push(repairedBlender.aiCall);
+          if (repairedBlender.repaired) {
+            allFiles = allFiles.map((f) =>
+              f.relativePath === bScript.relativePath ? repairedBlender.file : f,
+            );
+            await writeDesktopProject();
+            await unloadAllResidentOllamaModels(ollama.endpoint, log, signal);
+            log(`Retrying repaired Blender script: ${bScript.relativePath}`);
+            res = await tauriInvoke<RustCommandOutput>('run_blender_script', {
+              blenderPath: toolchain.blender_path,
+              projectRoot,
+              scriptRelPath: bScript.relativePath,
+              exportRelDir: 'Assets/Exports',
+            });
+          }
+        }
+        if (!res.success || res.exit_code !== 0) {
           okAll = false;
           log(`Blender exited ${res.exit_code}: ${(res.stderr || res.stdout).slice(0, 300)}`);
         }
@@ -998,27 +1060,96 @@ export async function generateGameProjectFlow(params: {
   }
   if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
 
-  // Unload active Ollama model before heavy UE5 compilation
-  if (ollama.active_loaded_model) {
-    log(`Unloading active Ollama model (${ollama.active_loaded_model}) before UE5 build`);
-    await tauriInvoke('unload_ollama_model', { modelTag: ollama.active_loaded_model }).catch(() => undefined);
-  }
+  // Unload all resident Ollama models via live /api/ps before heavy UE5 compilation
+  await unloadAllResidentOllamaModels(ollama.endpoint, log, signal);
 
-  // PHASE 7: BUILD (real UnrealBuildTool)
+  // PHASE 7: BUILD (real UnrealBuildTool + bounded multi-round AI compiler-error repair & rebuild loop)
   let ubtExecuted = false;
   let buildSucceeded = false;
+  let rebuildExecuted = false;
+  let rebuildSucceeded = false;
+  const MAX_UBT_REPAIR_ROUNDS = 3;
   if (toolchain.preferred_unreal?.ubt_path) {
     updatePhase('BUILD', 'running', `Compiling ${spec.projectName}Editor via UnrealBuildTool...`);
     ubtExecuted = true;
     try {
-      const buildRes = await tauriInvoke<RustCommandOutput>('run_unreal_build', {
+      let buildRes = await tauriInvoke<RustCommandOutput>('run_unreal_build', {
         ubtPath: toolchain.preferred_unreal.ubt_path,
         projectName: spec.projectName,
         projectRoot,
       });
-      buildSucceeded = buildRes.success;
-      if (!buildRes.success) {
-        log(`UBT failed (exit ${buildRes.exit_code}): ${(buildRes.stderr || buildRes.stdout).slice(0, 400)}`);
+      buildSucceeded = buildRes.success && buildRes.exit_code === 0;
+      if (!buildSucceeded) {
+        const buildOutput = [buildRes.stderr, buildRes.stdout].filter(Boolean).join('\n');
+        log(`UBT failed (exit ${buildRes.exit_code}): ${buildOutput.slice(0, 400)}`);
+        let parsedErrors = parseUbtCompilerErrors(buildOutput);
+        qaReport = qa.runVerification(spec, allFiles, {
+          unrealEngineDetected: true,
+          compileCheckExecuted: true,
+          compileErrors: parsedErrors,
+          repairedErrors: qaReport.repairedErrors,
+          assetLimitations: assetResult.limitations,
+        });
+
+        let round = 0;
+        let currentOutput = buildOutput;
+        while (!buildSucceeded && round < MAX_UBT_REPAIR_ROUNDS) {
+          if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
+          round += 1;
+          repairAttempted = true;
+          updatePhase(
+            'REPAIR',
+            'running',
+            `AI compiler repair round ${round}/${MAX_UBT_REPAIR_ROUNDS} (${parsedErrors.length} error(s))...`,
+          );
+          const repairedUbt = await errorRepairEngine.repairProjectWithAI(spec, allFiles, qaReport, {
+            modelManager: desktopAiMgr,
+            coderModelTag: pair.coder.ollamaTag,
+            enforceSequentialSwap: pair.enforceSequentialSwap,
+            ueVersion: toolchain.preferred_unreal.version,
+            buildOutputExcerpt: currentOutput,
+            signal,
+          });
+          allFiles = repairedUbt.files;
+          qaReport = repairedUbt.report;
+          aiCalls.push(...repairedUbt.aiCalls);
+
+          const appliedAny = repairedUbt.attempts.some((a) => a.resolved);
+          if (!appliedAny) {
+            log(`No actionable C++ patch produced on desktop UBT repair round ${round}; stopping loop.`);
+            break;
+          }
+
+          await writeDesktopProject();
+          await unloadAllResidentOllamaModels(ollama.endpoint, log, signal);
+          buildRes = await tauriInvoke<RustCommandOutput>('run_unreal_build', {
+            ubtPath: toolchain.preferred_unreal.ubt_path,
+            projectName: spec.projectName,
+            projectRoot,
+          });
+          rebuildExecuted = true;
+          rebuildSucceeded = buildRes.success && buildRes.exit_code === 0;
+          buildSucceeded = rebuildSucceeded;
+          currentOutput = [buildRes.stderr, buildRes.stdout].filter(Boolean).join('\n');
+          parsedErrors = parseUbtCompilerErrors(currentOutput);
+          qaReport = qa.runVerification(spec, allFiles, {
+            unrealEngineDetected: true,
+            compileCheckExecuted: true,
+            compileErrors: parsedErrors,
+            repairedErrors: qaReport.repairedErrors,
+            assetLimitations: assetResult.limitations,
+          });
+          if (rebuildSucceeded) {
+            repairResolved = true;
+          }
+          updatePhase(
+            'REPAIR',
+            rebuildSucceeded ? 'completed' : round < MAX_UBT_REPAIR_ROUNDS ? 'running' : 'failed',
+            rebuildSucceeded
+              ? `AI repair & rebuild succeeded on round ${round}`
+              : `Round ${round} rebuild failed (${parsedErrors.length} error(s))`,
+          );
+        }
       }
       updatePhase(
         'BUILD',
@@ -1141,8 +1272,8 @@ export async function generateGameProjectFlow(params: {
     ueTestsSucceeded,
     repairAttempted,
     repairResolved,
-    rebuildExecuted: false,
-    rebuildSucceeded: false,
+    rebuildExecuted,
+    rebuildSucceeded,
     packageRequested: false,
     packageExecuted: false,
     packageSucceeded: false,

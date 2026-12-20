@@ -113,6 +113,7 @@ export class PromptUnderstandingEngine {
       enforceSequentialSwap?: boolean;
       clarifications?: PromptClarificationAnswers;
       customProjectName?: string;
+      signal?: AbortSignal;
     },
   ): Promise<{
     specification: GameSpecification;
@@ -120,6 +121,12 @@ export class PromptUnderstandingEngine {
     plannerNote: string;
     aiCall?: AICallRecord;
   }> {
+    if (options?.signal?.aborted) {
+      const abortErr = new Error('Operation cancelled by user.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
     const trimmed = prompt.trim();
     if (trimmed.length < 8) {
       throw new Error(
@@ -134,7 +141,12 @@ export class PromptUnderstandingEngine {
     );
 
     if (options?.modelManager && options?.plannerModelTag) {
-      const status = await options.modelManager.checkStatus();
+      const status = await options.modelManager.checkStatus(options.signal);
+      if (options.signal?.aborted) {
+        const abortErr = new Error('Operation cancelled by user.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const plannerMatch = matchOllamaModel(
         status.installedModels,
         options.plannerModelTag,
@@ -172,6 +184,11 @@ export class PromptUnderstandingEngine {
       let lastOutput = '';
 
       for (let attempt = 1; attempt <= 2; attempt += 1) {
+        if (options.signal?.aborted) {
+          const abortErr = new Error('Operation cancelled by user.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         const retryNote =
           attempt === 2
             ? '\nCRITICAL: Previous output was not valid JSON. Return ONLY a single valid JSON object matching GameSpecification.'
@@ -184,12 +201,18 @@ export class PromptUnderstandingEngine {
             formatJson: true,
             temperature: 0.1,
             enforceSequentialSwap: options.enforceSequentialSwap ?? true,
+            signal: options.signal,
           },
         );
         totalDuration += aiRes.durationMs;
         lastOutput = aiRes.text;
 
         if (!aiRes.ok) {
+          if (options.signal?.aborted) {
+            const abortErr = new Error('Operation cancelled by user.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
           lastError = aiRes.error ?? 'Ollama inference error';
           continue;
         }

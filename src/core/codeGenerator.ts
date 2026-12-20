@@ -10,21 +10,73 @@ function apiMacro(projectName: string): string {
   return `${projectName.toUpperCase()}_API`;
 }
 
+function stripMarkdownCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenceMatch = trimmed.match(/^```(?:cpp|c\+\+|h|hpp|c)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
+  if (fenceMatch) {
+    return fenceMatch[1].trim();
+  }
+  return trimmed
+    .replace(/^```(?:cpp|c\+\+|h|hpp|c)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+}
+
+function containsForbiddenStubMarkers(content: string): boolean {
+  return /\b(?:TODO|FIXME|PLACEHOLDER_STUB|NOT_IMPLEMENTED_STUB)\b|\/\/\s*\.\.\./i.test(content);
+}
+
+function hasDanglingLocalIncludes(content: string, knownHeaders: Set<string>, mod: string): boolean {
+  const localIncludes = [...content.matchAll(/^#include\s+"([^"]+\.h)"/gm)].map((m) => m[1]);
+  for (const inc of localIncludes) {
+    if (inc.endsWith('.generated.h')) continue;
+    // Standard UE5 engine headers always include subdirectories (e.g. Components/ActorComponent.h, Kismet/...) or CoreMinimal.h
+    if (inc === 'CoreMinimal.h' || inc === `${mod}.h` || inc.includes('/')) continue;
+    if (knownHeaders.has(inc)) continue;
+    // Reject hallucinated single-filename local headers not present in our module
+    if (/^(Forge|Test|Custom|Game|Player|Enemy|Weapon|Item)/i.test(inc)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function validateGeneratedUeHeader(content: string, baseName: string): boolean {
+  if (containsForbiddenStubMarkers(content)) return false;
   const open = (content.match(/\{/g) ?? []).length;
   const close = (content.match(/\}/g) ?? []).length;
   if (open !== close || open === 0) return false;
   if (!content.includes('#pragma once')) return false;
   if (!content.includes(`#include "${baseName}.generated.h"`)) return false;
-  if (!content.includes('GENERATED_BODY()')) return false;
+  if (!/\b(UCLASS|USTRUCT|UENUM)\s*\(/.test(content)) return false;
+  if (/\bUCLASS\s*\(/.test(content) && !content.includes('GENERATED_BODY()')) return false;
   const includes = [...content.matchAll(/^#include\s+"([^"]+)"/gm)].map((m) => m[1]);
   return includes[includes.length - 1] === `${baseName}.generated.h`;
 }
 
-function validateGeneratedUeCpp(content: string, headerName: string): boolean {
+function validateGeneratedUeCpp(
+  content: string,
+  headerName: string,
+  knownHeaders?: Set<string>,
+  mod?: string,
+): boolean {
+  if (containsForbiddenStubMarkers(content)) return false;
   const open = (content.match(/\{/g) ?? []).length;
   const close = (content.match(/\}/g) ?? []).length;
-  return open === close && open > 0 && content.includes(`#include "${headerName}"`);
+  if (open !== close || open === 0) return false;
+  if (!content.includes(`#include "${headerName}"`)) return false;
+  if (knownHeaders && mod && hasDanglingLocalIncludes(content, knownHeaders, mod)) {
+    return false;
+  }
+  return true;
+}
+
+function sanitizeIdentifier(raw: string, fallback: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_]/g, '');
+  if (/^[A-Za-z][A-Za-z0-9_]{2,48}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return fallback;
 }
 
 export class CodeGenerationEngine {
@@ -34,6 +86,7 @@ export class CodeGenerationEngine {
       modelManager?: AIModelManager;
       coderModelTag?: string;
       enforceSequentialSwap?: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<{
     files: GeneratedProjectFile[];
@@ -41,6 +94,12 @@ export class CodeGenerationEngine {
     aiCalls: AICallRecord[];
     aiGenerationStatus: 'AI_GENERATED' | 'AI_GENERATION_BLOCKED' | 'FAILED';
   }> {
+    if (options?.signal?.aborted) {
+      const abortErr = new Error('Code generation aborted.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
     const files: GeneratedProjectFile[] = [];
     const aiCalls: AICallRecord[] = [];
     const mod = spec.projectName;
@@ -803,6 +862,12 @@ public:
 \tint32 GetCurrentLap() const { return CurrentLap; }
 
 \tUFUNCTION(BlueprintPure, Category = "GameForge|Race")
+\tint32 GetTotalLaps() const { return TotalLaps; }
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Race")
+\tfloat GetElapsedRaceTime() const { return ElapsedRaceTime; }
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Race")
 \tint32 GetNextCheckpointIndex() const { return ExpectedCheckpointIndex; }
 
 \tUFUNCTION(BlueprintPure, Category = "GameForge|Race")
@@ -945,6 +1010,7 @@ struct FForgeMissionRecord
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnMissionUpdatedSignature, const FForgeMissionRecord&, Mission);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnAllMissionsCompletedSignature);
 
 UCLASS()
 class ${api} UForgeMissionSubsystem : public UGameInstanceSubsystem
@@ -960,11 +1026,26 @@ public:
 \tUFUNCTION(BlueprintCallable, Category = "GameForge|Missions")
 \tvoid CompleteMission(FName MissionId);
 
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Missions")
+\tvoid FailMission(FName MissionId);
+
 \tUFUNCTION(BlueprintPure, Category = "GameForge|Missions")
 \tbool GetActiveMission(FForgeMissionRecord& OutMission) const;
 
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Missions")
+\tint32 GetCompletedMissionCount() const;
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Missions")
+\tint32 GetTotalMissionCount() const { return Missions.Num(); }
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Missions")
+\tbool AreAllMissionsCompleted() const;
+
 \tUPROPERTY(BlueprintAssignable, Category = "GameForge|Missions")
 \tFOnMissionUpdatedSignature OnMissionUpdated;
+
+\tUPROPERTY(BlueprintAssignable, Category = "GameForge|Missions")
+\tFOnAllMissionsCompletedSignature OnAllMissionsCompleted;
 
 private:
 \tUPROPERTY()
@@ -1029,6 +1110,23 @@ void UForgeMissionSubsystem::CompleteMission(FName MissionId)
 \t\t\tbreak;
 \t\t}
 \t}
+\tif (AreAllMissionsCompleted())
+\t{
+\t\tOnAllMissionsCompleted.Broadcast();
+\t}
+}
+
+void UForgeMissionSubsystem::FailMission(FName MissionId)
+{
+\tfor (FForgeMissionRecord& Entry : Missions)
+\t{
+\t\tif (Entry.MissionId == MissionId)
+\t\t{
+\t\t\tEntry.State = EForgeMissionState::Failed;
+\t\t\tOnMissionUpdated.Broadcast(Entry);
+\t\t\tbreak;
+\t\t}
+\t}
 }
 
 bool UForgeMissionSubsystem::GetActiveMission(FForgeMissionRecord& OutMission) const
@@ -1042,6 +1140,35 @@ bool UForgeMissionSubsystem::GetActiveMission(FForgeMissionRecord& OutMission) c
 \t\t}
 \t}
 \treturn false;
+}
+
+int32 UForgeMissionSubsystem::GetCompletedMissionCount() const
+{
+\tint32 Completed = 0;
+\tfor (const FForgeMissionRecord& Entry : Missions)
+\t{
+\t\tif (Entry.State == EForgeMissionState::Completed)
+\t\t{
+\t\t\tCompleted += 1;
+\t\t}
+\t}
+\treturn Completed;
+}
+
+bool UForgeMissionSubsystem::AreAllMissionsCompleted() const
+{
+\tif (Missions.Num() == 0)
+\t{
+\t\treturn false;
+\t}
+\tfor (const FForgeMissionRecord& Entry : Missions)
+\t{
+\t\tif (Entry.State != EForgeMissionState::Completed)
+\t\t{
+\t\t\treturn false;
+\t\t}
+\t}
+\treturn true;
 }
 `,
         },
@@ -1407,6 +1534,12 @@ public:
 
 \tUFUNCTION(BlueprintImplementableEvent, Category = "GameForge|UI")
 \tvoid UpdateWantedLevelDisplay(int32 WantedLevel);
+
+\tUFUNCTION(BlueprintImplementableEvent, Category = "GameForge|UI")
+\tvoid UpdateObjectiveProgress(int32 Completed, int32 Total);
+
+\tUFUNCTION(BlueprintImplementableEvent, Category = "GameForge|UI")
+\tvoid UpdateRaceTelemetry(int32 CurrentLap, int32 TotalLaps, float ElapsedSeconds, float SpeedKmh);
 };
 `,
         },
@@ -1708,12 +1841,12 @@ ${
       },
     );
 
-    // Real Qwen2.5-Coder invocation for prompt-tailored UE5 C++ extension component (validated + retried)
+    // Real Qwen2.5-Coder invocation for prompt-tailored UE5 C++ extension component + optional prompt-specific modules
     let usedLocalModel: string | null = null;
     let aiGenerationStatus: 'AI_GENERATED' | 'AI_GENERATION_BLOCKED' | 'FAILED' = 'AI_GENERATION_BLOCKED';
 
     if (options?.modelManager && options?.coderModelTag) {
-      const status = await options.modelManager.checkStatus();
+      const status = await options.modelManager.checkStatus(options.signal);
       const coderMatch = matchOllamaModel(
         status.installedModels,
         options.coderModelTag,
@@ -1728,7 +1861,7 @@ ${
           id: `ai_coder_${Date.now()}`,
           role: 'coder',
           modelTag: options.coderModelTag,
-          task: 'Generate prompt-specific UE5 C++ gameplay extension class',
+          task: 'Generate prompt-specific UE5 C++ gameplay systems',
           inputPreview: spec.originalPrompt.slice(0, 160),
           outputPreview: '',
           status: 'AI_GENERATION_BLOCKED',
@@ -1744,16 +1877,42 @@ ${
         let lastOut = '';
         let succeeded = false;
 
+        const knownHeaders = new Set(
+          files
+            .filter((f) => f.relativePath.endsWith('.h'))
+            .map((f) => f.relativePath.split('/').pop() ?? ''),
+        );
+        knownHeaders.add(`${mod}GameMode.h`);
+        knownHeaders.add('ForgePromptGameplayExtension.h');
+
+        const promptRequirementsSummary = spec.originalRequirements
+          .slice(0, 8)
+          .map((r, i) => `${i + 1}. ${r}`)
+          .join(' | ');
+        const missionsSummary = spec.missions
+          .map((m) => `${m.id}:${m.title} (${m.objectiveType})`)
+          .join(', ');
+
         for (let attempt = 1; attempt <= 2; attempt += 1) {
+          if (options.signal?.aborted) {
+            const abortErr = new Error('Code generation aborted.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+
           const promptUser = [
             `Project module: ${mod} (API macro: ${api}).`,
-            `Genre: ${spec.genre}. Subsystems: ${spec.requiredSubsystems.join(', ')}.`,
-            `Create a valid UE5 UActorComponent class named UForgePromptGameplayExtension declared in ForgePromptGameplayExtension.h and implemented in ForgePromptGameplayExtension.cpp`,
-            `tailored to: ${spec.originalPrompt.slice(0, 220)}.`,
-            'Return ONLY valid JSON with exact string keys "headerCode" and "cppCode".',
-            'Rules: headerCode must start with #pragma once, include "CoreMinimal.h", "Components/ActorComponent.h", and end includes with #include "ForgePromptGameplayExtension.generated.h", contain UCLASS(...) and GENERATED_BODY(). cppCode must start with #include "ForgePromptGameplayExtension.h".',
+            `Genre: ${spec.genre}. Perspective: ${spec.perspective}. Subsystems: ${spec.requiredSubsystems.join(', ')}.`,
+            `Requirements: ${promptRequirementsSummary || spec.originalPrompt.slice(0, 220)}.`,
+            missionsSummary ? `Missions: ${missionsSummary}.` : '',
+            `Create a valid UE5 UActorComponent class named UForgePromptGameplayExtension declared in ForgePromptGameplayExtension.h and implemented in ForgePromptGameplayExtension.cpp implementing prompt-specific mechanics, state tracking, and Blueprint-callable hooks for: ${spec.originalPrompt.slice(0, 240)}.`,
+            'Optionally include an "additionalSystems" array of extra UE5 actor/component classes [{ "fileBase": "ForgePrompt...", "system": "Core", "headerCode": "...", "cppCode": "..." }] for distinct mechanics or win/loss rules.',
+            'Return ONLY valid JSON with exact string keys "headerCode" and "cppCode" (and optional "additionalSystems").',
+            `Rules: Never emit TODO/FIXME stubs or markdown fences. Every header must start with #pragma once, include "CoreMinimal.h", end #includes with "<FileBase>.generated.h", contain UCLASS(...) with ${api} export macro and GENERATED_BODY(). Every cpp must start with #include "<FileBase>.h" and balance all braces.`,
             attempt === 2 ? `CRITICAL RETRY FIX: Previous output failed validation (${lastErr}).` : '',
-          ].join(' ');
+          ]
+            .filter(Boolean)
+            .join(' ');
 
           const res = await options.modelManager.generateCompletion(
             resolvedTag,
@@ -1763,6 +1922,7 @@ ${
               formatJson: true,
               temperature: 0.15,
               enforceSequentialSwap: options.enforceSequentialSwap ?? true,
+              signal: options.signal,
             },
           );
           totalDuration += res.durationMs;
@@ -1772,23 +1932,92 @@ ${
             continue;
           }
           try {
-            const parsed = JSON.parse(res.text) as { headerCode?: string; cppCode?: string };
-            const hCode = (parsed.headerCode ?? '').trim();
-            const cppCode = (parsed.cppCode ?? '').trim();
+            const parsed = JSON.parse(res.text) as {
+              headerCode?: string;
+              cppCode?: string;
+              additionalSystems?: Array<{
+                fileBase?: string;
+                system?: GameSubsystemType | 'Core';
+                headerCode?: string;
+                cppCode?: string;
+              }>;
+            };
+            const hCode = stripMarkdownCodeFences(parsed.headerCode ?? '');
+            const cppCode = stripMarkdownCodeFences(parsed.cppCode ?? '');
             if (!validateGeneratedUeHeader(hCode, 'ForgePromptGameplayExtension')) {
-              lastErr = 'Header failed UE5 UHT / brace / .generated.h validation';
+              lastErr = 'Header failed UE5 UHT / brace / .generated.h / stub validation';
               continue;
             }
-            if (!validateGeneratedUeCpp(cppCode, 'ForgePromptGameplayExtension.h')) {
-              lastErr = 'CPP source failed brace or include validation';
+            if (!validateGeneratedUeCpp(cppCode, 'ForgePromptGameplayExtension.h', knownHeaders, mod)) {
+              lastErr = 'CPP source failed brace, stub, or include validation';
               continue;
             }
+
+            const generatedPaths: string[] = [];
             const hPath = `Source/${mod}/Public/ForgePromptGameplayExtension.h`;
             const cPath = `Source/${mod}/Private/ForgePromptGameplayExtension.cpp`;
             files.push(
               { relativePath: hPath, category: 'cpp_header', system: 'Core', content: `${hCode}\n` },
               { relativePath: cPath, category: 'cpp_source', system: 'Core', content: `${cppCode}\n` },
             );
+            generatedPaths.push(hPath, cPath);
+
+            // Validate and add any prompt-specific additional systems returned by Qwen2.5-Coder
+            if (Array.isArray(parsed.additionalSystems)) {
+              const extraKnownHeaders = new Set(knownHeaders);
+              for (const extra of parsed.additionalSystems.slice(0, 4)) {
+                const rawBase = sanitizeIdentifier(extra.fileBase ?? '', '');
+                if (!rawBase || rawBase === 'ForgePromptGameplayExtension') continue;
+                extraKnownHeaders.add(`${rawBase}.h`);
+              }
+
+              for (const extra of parsed.additionalSystems.slice(0, 4)) {
+                const rawBase = sanitizeIdentifier(extra.fileBase ?? '', '');
+                if (!rawBase || rawBase === 'ForgePromptGameplayExtension') continue;
+                const eh = stripMarkdownCodeFences(extra.headerCode ?? '');
+                const ec = stripMarkdownCodeFences(extra.cppCode ?? '');
+                if (
+                  validateGeneratedUeHeader(eh, rawBase) &&
+                  validateGeneratedUeCpp(ec, `${rawBase}.h`, extraKnownHeaders, mod)
+                ) {
+                  const ehPath = `Source/${mod}/Public/${rawBase}.h`;
+                  const ecPath = `Source/${mod}/Private/${rawBase}.cpp`;
+                  files.push(
+                    {
+                      relativePath: ehPath,
+                      category: 'cpp_header',
+                      system: extra.system ?? 'Core',
+                      content: `${eh}\n`,
+                    },
+                    {
+                      relativePath: ecPath,
+                      category: 'cpp_source',
+                      system: extra.system ?? 'Core',
+                      content: `${ec}\n`,
+                    },
+                  );
+                  generatedPaths.push(ehPath, ecPath);
+                }
+              }
+            }
+
+            // Wire UForgePromptGameplayExtension cleanly into AForgePlayerController when AI generation succeeds
+            const pcIdx = files.findIndex((f) =>
+              f.relativePath.endsWith('ForgePlayerController.cpp'),
+            );
+            if (pcIdx >= 0 && !files[pcIdx].content.includes('ForgePromptGameplayExtension.h')) {
+              const pcOrig = files[pcIdx].content;
+              const withInclude = pcOrig.replace(
+                '#include "ForgePlayerController.h"\n',
+                '#include "ForgePlayerController.h"\n#include "ForgePromptGameplayExtension.h"\n',
+              );
+              const withInit = withInclude.replace(
+                '\tSuper::BeginPlay();\n',
+                `\tSuper::BeginPlay();\n\tif (APawn* ControlledPawn = GetPawn())\n\t{\n\t\tif (!ControlledPawn->FindComponentByClass<UForgePromptGameplayExtension>())\n\t\t{\n\t\t\tif (UForgePromptGameplayExtension* PromptExt = NewObject<UForgePromptGameplayExtension>(ControlledPawn))\n\t\t\t{\n\t\t\t\tPromptExt->RegisterComponent();\n\t\t\t}\n\t\t}\n\t}\n`,
+              );
+              files[pcIdx] = { ...files[pcIdx], content: withInit };
+            }
+
             usedLocalModel = resolvedTag;
             aiGenerationStatus = 'AI_GENERATED';
             succeeded = true;
@@ -1796,12 +2025,12 @@ ${
               id: `ai_coder_${Date.now()}`,
               role: 'coder',
               modelTag: resolvedTag,
-              task: 'Generate prompt-specific UE5 C++ gameplay extension class',
+              task: 'Generate prompt-specific UE5 C++ gameplay systems',
               inputPreview: promptUser.slice(0, 160),
               outputPreview: hCode.slice(0, 220),
               status: 'SUCCESS',
               durationMs: totalDuration,
-              generatedFilePaths: [hPath, cPath],
+              generatedFilePaths: generatedPaths,
               timestamp: new Date().toISOString(),
             });
             break;
@@ -1816,7 +2045,7 @@ ${
             id: `ai_coder_${Date.now()}`,
             role: 'coder',
             modelTag: resolvedTag,
-            task: 'Generate prompt-specific UE5 C++ gameplay extension class',
+            task: 'Generate prompt-specific UE5 C++ gameplay systems',
             inputPreview: spec.originalPrompt.slice(0, 160),
             outputPreview: lastOut.slice(0, 220),
             status: 'FAILED',

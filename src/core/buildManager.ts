@@ -10,6 +10,17 @@ function execFileWithAbort(
   options: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject({
+        stdout: '',
+        stderr: '',
+        message: 'Operation aborted.',
+        code: -1,
+        aborted: true,
+      });
+      return;
+    }
+
     const child = execFile(
       command,
       args,
@@ -54,6 +65,12 @@ function execFileWithAbort(
       }
     }
   });
+}
+
+function createBuildAbortError(): Error {
+  const err = new Error('Toolchain probe cancelled by user.');
+  err.name = 'AbortError';
+  return err;
 }
 
 export interface DetectedToolchain {
@@ -142,7 +159,12 @@ export class BuildManager {
   async detectToolchain(
     customUePath?: string,
     customBlenderPath?: string,
+    signal?: AbortSignal,
   ): Promise<DetectedToolchain> {
+    if (signal?.aborted) {
+      throw createBuildAbortError();
+    }
+
     const ueCandidates = [
       customUePath,
       'C:\\Program Files\\Epic Games\\UE_5.5',
@@ -161,6 +183,7 @@ export class BuildManager {
     let hasPythonPlugin = false;
 
     for (const candidate of ueCandidates) {
+      if (signal?.aborted) throw createBuildAbortError();
       const ubtWin = path.join(candidate, 'Engine', 'Binaries', 'DotNET', 'UnrealBuildTool', 'UnrealBuildTool.exe');
       const ubtLin = path.join(candidate, 'Engine', 'Build', 'BatchFiles', 'Linux', 'Build.sh');
       const editorWin = path.join(candidate, 'Engine', 'Binaries', 'Win64', 'UnrealEditor-Cmd.exe');
@@ -191,8 +214,9 @@ export class BuildManager {
     ].filter((p): p is string => Boolean(p && p.trim()));
 
     for (const bin of blenderCandidates) {
+      if (signal?.aborted) throw createBuildAbortError();
       try {
-        const { stdout } = await execFileWithAbort(bin, ['--version'], { timeoutMs: 2500 });
+        const { stdout } = await execFileWithAbort(bin, ['--version'], { timeoutMs: 2500, signal });
         if (stdout.toLowerCase().includes('blender')) {
           blenderFound = true;
           blenderPath = bin;
@@ -200,10 +224,12 @@ export class BuildManager {
           break;
         }
       } catch {
+        if (signal?.aborted) throw createBuildAbortError();
         // Continue probing next candidate
       }
     }
 
+    if (signal?.aborted) throw createBuildAbortError();
     let cppCompilerFound = false;
     let cppCompilerDetail = 'Visual Studio 2022 C++ Build Tools not detected';
     if (process.platform === 'win32') {
@@ -221,13 +247,14 @@ export class BuildManager {
               '-property',
               'displayName',
             ],
-            { timeoutMs: 2500 },
+            { timeoutMs: 2500, signal },
           );
           if (stdout.trim()) {
             cppCompilerFound = true;
             cppCompilerDetail = stdout.trim();
           }
         } catch {
+          if (signal?.aborted) throw createBuildAbortError();
           cppCompilerDetail = 'Visual Studio C++ Build Tools (VC.Tools.x86.x64) not found';
         }
       } else {
@@ -235,10 +262,11 @@ export class BuildManager {
       }
     } else {
       try {
-        const { stdout } = await execFileWithAbort('g++', ['--version'], { timeoutMs: 2000 });
+        const { stdout } = await execFileWithAbort('g++', ['--version'], { timeoutMs: 2000, signal });
         cppCompilerFound = true;
         cppCompilerDetail = `${stdout.split('\n')[0]} (Linux host; Windows MSVC required for Win64 UE5 builds)`;
       } catch {
+        if (signal?.aborted) throw createBuildAbortError();
         cppCompilerDetail = 'MSVC C++ Build Tools require Windows host';
       }
     }
@@ -254,14 +282,16 @@ export class BuildManager {
         : '',
     ].filter(Boolean);
     for (const bin of ollamaCandidates) {
+      if (signal?.aborted) throw createBuildAbortError();
       try {
-        const { stdout } = await execFileWithAbort(bin, ['--version'], { timeoutMs: 2000 });
+        const { stdout } = await execFileWithAbort(bin, ['--version'], { timeoutMs: 2000, signal });
         if (stdout.trim()) {
           ollamaBinaryFound = true;
           ollamaBinaryVersion = stdout.trim().split('\n')[0];
           break;
         }
       } catch {
+        if (signal?.aborted) throw createBuildAbortError();
         // Probe next candidate
       }
     }
@@ -514,19 +544,102 @@ export class BuildManager {
 
   parseCompilerErrors(buildOutput: string): QAErrorItem[] {
     const errors: QAErrorItem[] = [];
-    const lines = buildOutput.split('\n');
-    for (const line of lines) {
-      const match = line.match(/([^\s:]+\.(?:h|cpp|cs))\((\d+)\).*?:\s*(?:fatal )?error\s+[A-Z0-9]+:\s*(.+)/i);
-      if (match) {
-        errors.push({
-          id: `ubt_${errors.length + 1}`,
-          severity: 'critical',
-          category: 'cpp_syntax',
-          filePath: match[1],
-          line: Number(match[2]),
-          message: match[3].trim(),
-          suggestedFix: 'Inspect syntax/include at reported line and patch with Coding Model.',
-        });
+    const seen = new Set<string>();
+    const lines = buildOutput.split(/\r?\n/);
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+
+      // 1. MSVC C++/Build.cs error: C:\Path\File.cpp(42): error C2065: 'Foo': undeclared identifier
+      const msvcMatch = line.match(
+        /([^\s*?"<>|]+?\.(?:h|cpp|cs))\((\d+)(?:,\d+)?\)\s*:\s*(?:fatal\s+)?error\s+([A-Z0-9]+)\s*:\s*(.+)/i,
+      );
+      if (msvcMatch) {
+        const fp = msvcMatch[1].replace(/\\/g, '/');
+        const ln = Number(msvcMatch[2]);
+        const code = msvcMatch[3].toUpperCase();
+        const msg = `[${code}] ${msvcMatch[4].trim()}`;
+        const sig = `${fp}:${ln}:${msg}`;
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          errors.push({
+            id: `ubt_${errors.length + 1}`,
+            severity: 'critical',
+            category: fp.endsWith('.Build.cs') ? 'dependency' : msg.includes('include') ? 'missing_include' : 'cpp_syntax',
+            filePath: fp,
+            line: ln,
+            message: msg,
+            suggestedFix: 'Inspect reported compiler code/line and patch with local coding model.',
+          });
+        }
+        continue;
+      }
+
+      // 2. UnrealHeaderTool (UHT) error: C:\Path\File.h(12): Error: ...
+      const uhtMatch = line.match(
+        /([^\s*?"<>|]+?\.(?:h|cpp))\s*\((\d+)\)\s*:\s*Error\s*:\s*(.+)/i,
+      );
+      if (uhtMatch) {
+        const fp = uhtMatch[1].replace(/\\/g, '/');
+        const ln = Number(uhtMatch[2]);
+        const msg = `[UHT] ${uhtMatch[3].trim()}`;
+        const sig = `${fp}:${ln}:${msg}`;
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          errors.push({
+            id: `ubt_${errors.length + 1}`,
+            severity: 'critical',
+            category: 'cpp_syntax',
+            filePath: fp,
+            line: ln,
+            message: msg,
+            suggestedFix: 'Fix UE5 reflection macro / .generated.h ordering reported by UnrealHeaderTool.',
+          });
+        }
+        continue;
+      }
+
+      // 3. Clang/Linux error: /path/File.cpp:42:10: error: ...
+      const clangMatch = line.match(
+        /([^\s:]+\.(?:h|cpp)):(\d+):\d+:\s*(?:fatal\s+)?error:\s*(.+)/i,
+      );
+      if (clangMatch) {
+        const fp = clangMatch[1].replace(/\\/g, '/');
+        const ln = Number(clangMatch[2]);
+        const msg = clangMatch[3].trim();
+        const sig = `${fp}:${ln}:${msg}`;
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          errors.push({
+            id: `ubt_${errors.length + 1}`,
+            severity: 'critical',
+            category: msg.includes('file not found') ? 'missing_include' : 'cpp_syntax',
+            filePath: fp,
+            line: ln,
+            message: msg,
+            suggestedFix: 'Inspect syntax/include at reported line and patch with local coding model.',
+          });
+        }
+        continue;
+      }
+
+      // 4. MSVC Linker LNK2019 / LNK2001 unresolved external symbol or Build.cs dependency error
+      const lnkMatch = line.match(/(?:\.(?:obj|lib)\s*:\s*)?(?:fatal\s+)?error\s+(LNK\d+)\s*:\s*(.+)/i);
+      if (lnkMatch) {
+        const msg = `[${lnkMatch[1].toUpperCase()}] ${lnkMatch[2].trim()}`;
+        const sig = `Build.cs:0:${msg}`;
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          errors.push({
+            id: `ubt_${errors.length + 1}`,
+            severity: 'critical',
+            category: 'dependency',
+            filePath: 'Build.cs',
+            message: msg,
+            suggestedFix: 'Ensure missing UE5 module is added to PublicDependencyModuleNames in .Build.cs or symbol is implemented in .cpp.',
+          });
+        }
       }
     }
     return errors;

@@ -25,6 +25,123 @@ export interface FileBackupEntry {
   content: string;
 }
 
+export function parseUbtCompilerErrors(buildOutput: string): QAErrorItem[] {
+  const errors: QAErrorItem[] = [];
+  const seen = new Set<string>();
+  const lines = buildOutput.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const msvcMatch = line.match(
+      /([^\s*?"<>|]+?\.(?:h|cpp|cs))\((\d+)(?:,\d+)?\)\s*:\s*(?:fatal\s+)?error\s+([A-Z0-9]+)\s*:\s*(.+)/i,
+    );
+    if (msvcMatch) {
+      const fp = msvcMatch[1].replace(/\\/g, '/');
+      const ln = Number(msvcMatch[2]);
+      const code = msvcMatch[3].toUpperCase();
+      const msg = `[${code}] ${msvcMatch[4].trim()}`;
+      const sig = `${fp}:${ln}:${msg}`;
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        errors.push({
+          id: `ubt_${errors.length + 1}`,
+          severity: 'critical',
+          category: fp.endsWith('.Build.cs') ? 'dependency' : msg.includes('include') ? 'missing_include' : 'cpp_syntax',
+          filePath: fp,
+          line: ln,
+          message: msg,
+          suggestedFix: 'Inspect reported compiler code/line and patch with local coding model.',
+        });
+      }
+      continue;
+    }
+
+    const uhtMatch = line.match(
+      /([^\s*?"<>|]+?\.(?:h|cpp))\s*\((\d+)\)\s*:\s*Error\s*:\s*(.+)/i,
+    );
+    if (uhtMatch) {
+      const fp = uhtMatch[1].replace(/\\/g, '/');
+      const ln = Number(uhtMatch[2]);
+      const msg = `[UHT] ${uhtMatch[3].trim()}`;
+      const sig = `${fp}:${ln}:${msg}`;
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        errors.push({
+          id: `ubt_${errors.length + 1}`,
+          severity: 'critical',
+          category: 'cpp_syntax',
+          filePath: fp,
+          line: ln,
+          message: msg,
+          suggestedFix: 'Fix UE5 reflection macro / .generated.h ordering reported by UnrealHeaderTool.',
+        });
+      }
+      continue;
+    }
+
+    const clangMatch = line.match(
+      /([^\s:]+\.(?:h|cpp)):(\d+):\d+:\s*(?:fatal\s+)?error:\s*(.+)/i,
+    );
+    if (clangMatch) {
+      const fp = clangMatch[1].replace(/\\/g, '/');
+      const ln = Number(clangMatch[2]);
+      const msg = clangMatch[3].trim();
+      const sig = `${fp}:${ln}:${msg}`;
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        errors.push({
+          id: `ubt_${errors.length + 1}`,
+          severity: 'critical',
+          category: msg.includes('file not found') ? 'missing_include' : 'cpp_syntax',
+          filePath: fp,
+          line: ln,
+          message: msg,
+          suggestedFix: 'Inspect syntax/include at reported line and patch with local coding model.',
+        });
+      }
+      continue;
+    }
+
+    const lnkMatch = line.match(/(?:\.(?:obj|lib)\s*:\s*)?(?:fatal\s+)?error\s+(LNK\d+)\s*:\s*(.+)/i);
+    if (lnkMatch) {
+      const msg = `[${lnkMatch[1].toUpperCase()}] ${lnkMatch[2].trim()}`;
+      const sig = `Build.cs:0:${msg}`;
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        errors.push({
+          id: `ubt_${errors.length + 1}`,
+          severity: 'critical',
+          category: 'dependency',
+          filePath: 'Build.cs',
+          message: msg,
+          suggestedFix: 'Add missing UE5 module in .Build.cs or implement unresolved symbol.',
+        });
+      }
+    }
+  }
+  return errors;
+}
+
+function stripMarkdownFences(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^```(?:[a-zA-Z0-9_+-]+)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/);
+  if (match) return match[1].trim();
+  return trimmed.replace(/^```(?:[a-zA-Z0-9_+-]+)?\s*/i, '').replace(/```\s*$/i, '').trim();
+}
+
+function formatLineExcerpt(content: string, lineNumber?: number): string {
+  if (!lineNumber || lineNumber <= 0) return '';
+  const lines = content.split('\n');
+  const start = Math.max(0, lineNumber - 15);
+  const end = Math.min(lines.length, lineNumber + 15);
+  return lines
+    .slice(start, end)
+    .map((line, i) => `${start + i + 1 === lineNumber ? '>>>' : '   '} ${start + i + 1}: ${line}`)
+    .join('\n');
+}
+
 export class ErrorRepairEngine {
   private qaEngine = new AutoQAEngine();
 
@@ -62,9 +179,19 @@ export class ErrorRepairEngine {
     ) {
       const prioritized = this.prioritizeErrors(currentReport.failedChecks);
       const topError = prioritized[0];
-      const targetIndex = workingFiles.findIndex(
-        (f) => f.relativePath === topError.filePath,
+      const normErrPath = topError.filePath.replace(/\\/g, '/');
+      let targetIndex = workingFiles.findIndex(
+        (f) => f.relativePath === normErrPath || f.relativePath.endsWith(normErrPath) || normErrPath.endsWith(f.relativePath),
       );
+      if (targetIndex === -1) {
+        const baseName = normErrPath.split('/').pop() ?? '';
+        const baseMatches = workingFiles
+          .map((f, idx) => (baseName && f.relativePath.endsWith(`/${baseName}`) ? idx : -1))
+          .filter((idx) => idx >= 0);
+        if (baseMatches.length === 1) {
+          targetIndex = baseMatches[0];
+        }
+      }
 
       if (targetIndex === -1) {
         attempts.push({
@@ -74,7 +201,7 @@ export class ErrorRepairEngine {
           filePath: topError.filePath,
           backupPath: 'none',
           modelUsed,
-          summary: `Target file ${topError.filePath} not found for automated patch; manual or generator intervention required.`,
+          summary: `Target file ${topError.filePath} not found for deterministic patch; deferring to AI repair if available.`,
           resolved: false,
           introducedNewErrors: false,
         });
@@ -100,7 +227,7 @@ export class ErrorRepairEngine {
           filePath: targetFile.relativePath,
           backupPath,
           modelUsed,
-          summary: `No safe automated patch available for "${topError.message}".`,
+          summary: `No deterministic patch rule matched "${topError.message}".`,
           resolved: false,
           introducedNewErrors: false,
         });
@@ -130,9 +257,13 @@ export class ErrorRepairEngine {
         content: patchedContent,
       };
 
+      const remainingCompileErrors = currentReport.failedChecks.filter(
+        (e) => e.id.startsWith('ubt_') && e.id !== topError.id,
+      );
       const nextReport = this.qaEngine.runVerification(spec, workingFiles, {
         unrealEngineDetected: initialReport.unrealEngineDetected,
         compileCheckExecuted: initialReport.compileCheckExecuted,
+        compileErrors: remainingCompileErrors,
         assetLimitations: initialReport.remainingLimitations,
       });
 
@@ -248,6 +379,9 @@ export class ErrorRepairEngine {
       modelManager?: AIModelManager;
       coderModelTag?: string;
       enforceSequentialSwap?: boolean;
+      ueVersion?: string | null;
+      buildOutputExcerpt?: string;
+      signal?: AbortSignal;
     },
   ): Promise<{
     files: GeneratedProjectFile[];
@@ -272,7 +406,7 @@ export class ErrorRepairEngine {
       return { files: workingFiles, backups, report: currentReport, attempts, aiCalls };
     }
 
-    const status = await options.modelManager.checkStatus();
+    const status = await options.modelManager.checkStatus(options.signal);
     const coderMatch = matchOllamaModel(
       status.installedModels,
       options.coderModelTag,
@@ -297,41 +431,75 @@ export class ErrorRepairEngine {
 
     const resolvedTag = coderMatch.matchedTag ?? options.coderModelTag;
     const seenSignatures = new Set<string>();
+    const startRound = attempts.filter((a) => a.resolved).length + 1;
 
-    for (let round = attempts.length + 1; round <= MAX_REPAIR_ATTEMPTS && currentReport.failedChecks.length > 0; round += 1) {
+    for (let round = startRound; round <= MAX_REPAIR_ATTEMPTS && currentReport.failedChecks.length > 0; round += 1) {
+      if (options.signal?.aborted) {
+        const abortErr = new Error('AI repair aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
       const topError = this.prioritizeErrors(currentReport.failedChecks)[0];
-      const signature = `${topError.filePath}:${topError.message}`;
+      const signature = `${topError.filePath}:${topError.line ?? 0}:${topError.message}`;
       if (seenSignatures.has(signature)) {
         break;
       }
       seenSignatures.add(signature);
 
-      const targetIdx = workingFiles.findIndex(
-        (f) => f.relativePath.endsWith(topError.filePath) || topError.filePath.endsWith(f.relativePath),
+      const normErrPath = topError.filePath.replace(/\\/g, '/');
+      let targetIdx = workingFiles.findIndex(
+        (f) =>
+          f.relativePath === normErrPath ||
+          f.relativePath.endsWith(normErrPath) ||
+          normErrPath.endsWith(f.relativePath),
       );
+      if (targetIdx === -1) {
+        const baseName = normErrPath.split('/').pop() ?? '';
+        const baseMatches = workingFiles
+          .map((f, idx) => (baseName && f.relativePath.endsWith(`/${baseName}`) ? idx : -1))
+          .filter((idx) => idx >= 0);
+        if (baseMatches.length === 1) {
+          targetIdx = baseMatches[0];
+        }
+      }
       if (targetIdx === -1) break;
 
       const targetFile = workingFiles[targetIdx];
+      const lineContext = formatLineExcerpt(targetFile.content, topError.line);
+      const userPrompt = [
+        `UE Version: ${options.ueVersion ?? '5.4'}. Module: ${spec.projectName}.`,
+        `File: ${targetFile.relativePath}`,
+        topError.line ? `Line: ${topError.line}` : '',
+        `Error: ${topError.message}`,
+        lineContext ? `\nError Context:\n${lineContext}` : '',
+        options.buildOutputExcerpt ? `\nCompiler Log Excerpt:\n${options.buildOutputExcerpt.slice(0, 600)}` : '',
+        `\nCurrent code:\n${targetFile.content}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
       const res = await options.modelManager.generateCompletion(
         resolvedTag,
-        'You are an Unreal Engine 5 C++ compiler repair specialist. Output ONLY JSON {"patchedContent": "..."} fixing the exact compiler/UHT error while preserving all classes and functions.',
-        `File: ${targetFile.relativePath}\nError: ${topError.message}\n\nCurrent code:\n${targetFile.content}`,
+        'You are an Unreal Engine 5 C++ compiler repair specialist. Output ONLY JSON {"patchedContent": "..."} fixing the exact compiler/UHT error while preserving all classes, UPROPERTY/UFUNCTION macros, and without adding TODO stubs or markdown fences.',
+        userPrompt,
         {
           formatJson: true,
           temperature: 0.1,
           enforceSequentialSwap: options.enforceSequentialSwap ?? true,
+          signal: options.signal,
         },
       );
 
       let patched = '';
       try {
         const parsed = JSON.parse(res.text) as { patchedContent?: string };
-        patched = (parsed.patchedContent ?? '').trim();
+        patched = stripMarkdownFences(parsed.patchedContent ?? '');
       } catch {
         patched = '';
       }
 
-      if (!res.ok || !patched || patched === targetFile.content) {
+      if (!res.ok || !patched || patched === targetFile.content.trim() || /\b(?:TODO|FIXME)\b/.test(patched)) {
         aiCalls.push({
           id: `ai_repair_${round}_${Date.now()}`,
           role: 'coder',
@@ -341,7 +509,7 @@ export class ErrorRepairEngine {
           outputPreview: res.text.slice(0, 200),
           status: 'FAILED',
           durationMs: res.durationMs,
-          error: res.error ?? 'Invalid repair JSON or no change produced',
+          error: res.error ?? 'Invalid repair JSON, stub output, or no change produced',
           generatedFilePaths: [],
           timestamp: new Date().toISOString(),
         });
@@ -364,9 +532,13 @@ export class ErrorRepairEngine {
       });
 
       workingFiles[targetIdx] = { ...targetFile, content: `${patched}\n` };
+      const remainingCompileErrors = currentReport.failedChecks.filter(
+        (e) => e.id.startsWith('ubt_') && e.filePath !== topError.filePath,
+      );
       const nextReport = this.qaEngine.runVerification(spec, workingFiles, {
         unrealEngineDetected: initialReport.unrealEngineDetected,
         compileCheckExecuted: initialReport.compileCheckExecuted,
+        compileErrors: remainingCompileErrors,
         assetLimitations: initialReport.remainingLimitations,
       });
 
@@ -413,6 +585,130 @@ export class ErrorRepairEngine {
       report: { ...currentReport, repairedErrors: attempts },
       attempts,
       aiCalls,
+    };
+  }
+
+  /**
+   * Feeds Blender Python tracebacks back into Qwen2.5-Coder to repair broken bpy scripts.
+   */
+  async repairBlenderScriptWithAI(
+    spec: GameSpecification,
+    scriptFile: GeneratedProjectFile,
+    blenderOutput: string,
+    options?: {
+      modelManager?: AIModelManager;
+      coderModelTag?: string;
+      enforceSequentialSwap?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<{
+    repaired: boolean;
+    file: GeneratedProjectFile;
+    backup?: FileBackupEntry;
+    aiCall?: AICallRecord;
+  }> {
+    if (!options?.modelManager || !options?.coderModelTag) {
+      return { repaired: false, file: scriptFile };
+    }
+
+    const status = await options.modelManager.checkStatus(options.signal);
+    const match = matchOllamaModel(
+      status.installedModels,
+      options.coderModelTag,
+      status.modelDetails,
+    );
+    if (!status.running || !match.installed) {
+      return {
+        repaired: false,
+        file: scriptFile,
+        aiCall: {
+          id: `ai_bpy_repair_${Date.now()}`,
+          role: 'coder',
+          modelTag: options.coderModelTag,
+          task: `Repair Blender bpy script (${scriptFile.relativePath})`,
+          inputPreview: blenderOutput.slice(0, 140),
+          outputPreview: '',
+          status: 'AI_GENERATION_BLOCKED',
+          durationMs: 0,
+          error: !status.running ? (status.error ?? 'Ollama offline') : match.reason,
+          generatedFilePaths: [],
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    const resolvedTag = match.matchedTag ?? options.coderModelTag;
+    const res = await options.modelManager.generateCompletion(
+      resolvedTag,
+      'You are a Blender 4.x Python technical artist repairing a failing headless bpy script. Output ONLY JSON {"patchedContent": "..."} with pure valid Python importing bpy, os, sys and exporting non-empty FBX into --out without os.system/subprocess/eval/exec or markdown fences.',
+      `Genre: ${spec.genre}\nScript: ${scriptFile.relativePath}\nBlender Traceback/Output:\n${blenderOutput.slice(0, 900)}\n\nCurrent Python:\n${scriptFile.content}`,
+      {
+        formatJson: true,
+        temperature: 0.1,
+        enforceSequentialSwap: options.enforceSequentialSwap ?? true,
+        signal: options.signal,
+      },
+    );
+
+    let patched = '';
+    try {
+      const parsed = JSON.parse(res.text) as { patchedContent?: string };
+      patched = stripMarkdownFences(parsed.patchedContent ?? '');
+    } catch {
+      patched = '';
+    }
+
+    const isSafe =
+      res.ok &&
+      patched.length > 0 &&
+      patched !== scriptFile.content.trim() &&
+      patched.includes('import bpy') &&
+      patched.includes('export_scene.fbx') &&
+      !/\b(os\.system|subprocess|eval\(|exec\(|TODO|FIXME)\b/.test(patched);
+
+    if (!isSafe) {
+      return {
+        repaired: false,
+        file: scriptFile,
+        aiCall: {
+          id: `ai_bpy_repair_${Date.now()}`,
+          role: 'coder',
+          modelTag: resolvedTag,
+          task: `Repair Blender bpy script (${scriptFile.relativePath})`,
+          inputPreview: blenderOutput.slice(0, 140),
+          outputPreview: res.text.slice(0, 200),
+          status: 'FAILED',
+          durationMs: res.durationMs,
+          error: res.error ?? 'Generated Blender repair failed safety/bpy checks.',
+          generatedFilePaths: [],
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    const backup: FileBackupEntry = {
+      backupId: `bkp_bpy_${Date.now()}`,
+      filePath: scriptFile.relativePath,
+      timestamp: new Date().toISOString(),
+      content: scriptFile.content,
+    };
+
+    return {
+      repaired: true,
+      file: { ...scriptFile, content: `${patched}\n` },
+      backup,
+      aiCall: {
+        id: `ai_bpy_repair_${Date.now()}`,
+        role: 'coder',
+        modelTag: resolvedTag,
+        task: `Repair Blender bpy script (${scriptFile.relativePath})`,
+        inputPreview: blenderOutput.slice(0, 140),
+        outputPreview: patched.slice(0, 200),
+        status: 'SUCCESS',
+        durationMs: res.durationMs,
+        generatedFilePaths: [scriptFile.relativePath],
+        timestamp: new Date().toISOString(),
+      },
     };
   }
 }
