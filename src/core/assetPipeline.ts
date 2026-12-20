@@ -123,16 +123,16 @@ export class AssetPipeline {
     const isRacing = spec.requiredSubsystems.includes('RaceSystem');
     const isUrban = spec.environments.some((e) => e.biome.includes('Urban'));
 
-    // 1. Real Blender 4.x bpy procedural environment architecture with bevels, bmesh, procedural PBR noise/bump nodes, UV & UCX collision
+    // 1. Real Blender 4.x bpy procedural environment architecture with bevels, bmesh, z=0 grounded pivot, weighted normals, packed ORM PNGs, LOD1 & UCX collision
     files.push({
       relativePath: 'Assets/BlenderScripts/generate_environment_props.py',
       category: 'blender_py',
       system: 'Core',
       content: `"""
-GAMEFORGE AI - Blender 4.x Headless Asset Generator (Modular Beveled Architecture)
+GAMEFORGE AI - Blender 4.x Headless Asset Generator (Modular Beveled Architecture + PBR ORM + LOD1)
 Run with: blender --background --python generate_environment_props.py -- --out <export_dir>
-Creates detailed modular tower/structure with beveled podium, recessed window mullions, entrance canopy,
-rooftop mechanical unit, procedural PBR shader nodes (Noise + Bump), smart UV map, and UCX collision.
+Creates modular tower/structure grounded at z=0 with beveled podium, recessed window mullions, entrance canopy,
+rooftop mechanical unit, procedural PBR shader nodes (Noise + Bump), packed ORM/Albedo PNGs, LOD1 decimation, smart UV map, and UCX collision.
 """
 import json
 import os
@@ -143,6 +143,80 @@ import bmesh
 def clear_scene():
     bpy.ops.object.select_all(action='SELECT')
     bpy.ops.object.delete(use_global=False)
+
+def ground_pivot_to_z_zero(obj):
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    if bm.verts:
+        min_z = min(v.co.z for v in bm.verts)
+        if abs(min_z) > 1e-5:
+            for v in bm.verts:
+                v.co.z -= min_z
+            bm.normal_update()
+            bm.to_mesh(obj.data)
+    bm.free()
+    obj.location = (0.0, 0.0, 0.0)
+    obj.data.update()
+
+def apply_weighted_normals(obj):
+    bpy.ops.object.shade_smooth()
+    try:
+        mod = obj.modifiers.new(name="ForgeWeightedNormal", type='WEIGHTED_NORMAL')
+        mod.keep_sharp = True
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+    except Exception:
+        pass
+
+def export_pbr_orm_textures(export_dir: str, asset_name: str, albedo_rgb: tuple, ao_val: float, roughness_val: float, metallic_val: float):
+    tex_dir = os.path.join(export_dir, "Textures")
+    os.makedirs(tex_dir, exist_ok=True)
+    size = 64
+    albedo_path = os.path.join(tex_dir, f"T_{asset_name}_Albedo.png")
+    orm_path = os.path.join(tex_dir, f"T_{asset_name}_ORM.png")
+
+    img_albedo = bpy.data.images.new(f"T_{asset_name}_Albedo", width=size, height=size, alpha=False)
+    img_albedo.pixels = [albedo_rgb[0], albedo_rgb[1], albedo_rgb[2], 1.0] * (size * size)
+    img_albedo.filepath_raw = albedo_path
+    img_albedo.file_format = 'PNG'
+    img_albedo.save()
+
+    # Packed ORM channel layout: R=Occlusion, G=Roughness, B=Metallic
+    img_orm = bpy.data.images.new(f"T_{asset_name}_ORM", width=size, height=size, alpha=False)
+    img_orm.pixels = [ao_val, roughness_val, metallic_val, 1.0] * (size * size)
+    img_orm.filepath_raw = orm_path
+    img_orm.file_format = 'PNG'
+    img_orm.save()
+    return {"albedo": albedo_path, "orm": orm_path, "ormLayout": "R=Occlusion,G=Roughness,B=Metallic"}
+
+def export_lod1_sibling(src_obj, export_dir: str, mesh_name: str, ratio: float = 0.45):
+    lod_dir = os.path.join(export_dir, "LODs")
+    os.makedirs(lod_dir, exist_ok=True)
+    lod_obj = src_obj.copy()
+    lod_obj.data = src_obj.data.copy()
+    lod_obj.name = f"{mesh_name}_LOD1"
+    bpy.context.collection.objects.link(lod_obj)
+    try:
+        dec = lod_obj.modifiers.new(name="ForgeLOD1Decimate", type='DECIMATE')
+        dec.ratio = ratio
+        bpy.context.view_layer.objects.active = lod_obj
+        bpy.ops.object.modifier_apply(modifier=dec.name)
+    except Exception:
+        pass
+    bpy.ops.object.select_all(action='DESELECT')
+    lod_obj.select_set(True)
+    bpy.context.view_layer.objects.active = lod_obj
+    lod_fbx = os.path.join(lod_dir, f"{mesh_name}_LOD1.fbx")
+    bpy.ops.export_scene.fbx(
+        filepath=lod_fbx,
+        use_selection=True,
+        apply_scale_options='FBX_SCALE_UNITS',
+        axis_forward='-Z',
+        axis_up='Y',
+    )
+    lod_size = os.path.getsize(lod_fbx) if os.path.exists(lod_fbx) else 0
+    bpy.data.objects.remove(lod_obj, do_unlink=True)
+    return {"lod1Path": lod_fbx, "lod1SizeBytes": lod_size}
 
 def create_pbr_material(name: str, base_color: tuple, roughness: float, metallic: float = 0.0, noise_scale: float = 12.0, bump_strength: float = 0.12):
     mat = bpy.data.materials.new(name=name)
@@ -238,7 +312,8 @@ def build_modular_building(export_dir: str):
     bpy.ops.object.join()
     core = bpy.context.active_object
     core.name = mesh_name
-    bpy.ops.object.shade_smooth()
+    ground_pivot_to_z_zero(core)
+    apply_weighted_normals(core)
     ensure_box_uv(core)
 
     # UE5 Convex Collision Meshes (UCX_<MeshName>)
@@ -254,13 +329,16 @@ def build_modular_building(export_dir: str):
     col_base.scale = (9.3, 9.3, 2.3)
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
 
+    os.makedirs(export_dir, exist_ok=True)
+    tex_info = export_pbr_orm_textures(export_dir, mesh_name, (0.28, 0.30, 0.34), 0.92, 0.72, 0.10)
+    lod_info = export_lod1_sibling(core, export_dir, mesh_name, 0.45)
+
     bpy.ops.object.select_all(action='DESELECT')
     core.select_set(True)
     col.select_set(True)
     col_base.select_set(True)
     bpy.context.view_layer.objects.active = core
 
-    os.makedirs(export_dir, exist_ok=True)
     fbx_path = os.path.join(export_dir, f"{mesh_name}.fbx")
     bpy.ops.export_scene.fbx(
         filepath=fbx_path,
@@ -278,8 +356,13 @@ def build_modular_building(export_dir: str):
             "sizeBytes": size_bytes,
             "vertices": len(core.data.vertices),
             "faces": len(core.data.polygons),
+            "pivotZ": 0.0,
             "hasCollision": True,
             "hasUV": len(core.data.uv_layers) > 0,
+            "lods": ["LOD0", "LOD1"],
+            "lod1": lod_info,
+            "textures": tex_info,
+            "materialInstance": f"/Game/Materials/MI_{mesh_name}",
         }, fh, indent=2)
     print(f"Exported Blender FBX: {fbx_path} ({size_bytes} bytes)")
 
@@ -312,6 +395,50 @@ import bmesh
 def clear_scene():
     bpy.ops.object.select_all(action='SELECT')
     bpy.ops.object.delete(use_global=False)
+
+def ground_pivot_to_z_zero(obj):
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    if bm.verts:
+        min_z = min(v.co.z for v in bm.verts)
+        if abs(min_z) > 1e-5:
+            for v in bm.verts:
+                v.co.z -= min_z
+            bm.normal_update()
+            bm.to_mesh(obj.data)
+    bm.free()
+    obj.location = (0.0, 0.0, 0.0)
+    obj.data.update()
+
+def apply_weighted_normals(obj):
+    bpy.ops.object.shade_smooth()
+    try:
+        mod = obj.modifiers.new(name="ForgeWeightedNormal", type='WEIGHTED_NORMAL')
+        mod.keep_sharp = True
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+    except Exception:
+        pass
+
+def export_pbr_orm_textures(export_dir: str, asset_name: str, albedo_rgb: tuple, ao_val: float, roughness_val: float, metallic_val: float):
+    tex_dir = os.path.join(export_dir, "Textures")
+    os.makedirs(tex_dir, exist_ok=True)
+    size = 64
+    albedo_path = os.path.join(tex_dir, f"T_{asset_name}_Albedo.png")
+    orm_path = os.path.join(tex_dir, f"T_{asset_name}_ORM.png")
+
+    img_albedo = bpy.data.images.new(f"T_{asset_name}_Albedo", width=size, height=size, alpha=False)
+    img_albedo.pixels = [albedo_rgb[0], albedo_rgb[1], albedo_rgb[2], 1.0] * (size * size)
+    img_albedo.filepath_raw = albedo_path
+    img_albedo.file_format = 'PNG'
+    img_albedo.save()
+
+    img_orm = bpy.data.images.new(f"T_{asset_name}_ORM", width=size, height=size, alpha=False)
+    img_orm.pixels = [ao_val, roughness_val, metallic_val, 1.0] * (size * size)
+    img_orm.filepath_raw = orm_path
+    img_orm.file_format = 'PNG'
+    img_orm.save()
+    return {"albedo": albedo_path, "orm": orm_path, "ormLayout": "R=Occlusion,G=Roughness,B=Metallic"}
 
 def make_mat(name: str, color: tuple, metallic: float, roughness: float, emission_strength: float = 0.0):
     mat = bpy.data.materials.new(name=name)
@@ -368,7 +495,6 @@ def build_sedan(export_dir: str):
     for side_y in (-0.72, 0.72):
         parts.append(add_beveled_part((2.23, side_y, 0.74), (0.08, 0.28, 0.14), (0.0, 0.0, 0.0), headlight, 0.02))
         parts.append(add_beveled_part((-2.23, side_y, 0.76), (0.08, 0.30, 0.14), (0.0, 0.0, 0.0), taillight, 0.02))
-        # Wheel arch fender flare
         for wx in (-1.38, 1.38):
             parts.append(add_beveled_part((wx, side_y * 1.30, 0.72), (0.92, 0.16, 0.18), (0.0, 0.0, 0.0), paint, 0.04))
 
@@ -403,7 +529,8 @@ def build_sedan(export_dir: str):
     bpy.context.view_layer.objects.active = chassis
     bpy.ops.object.join()
     chassis.name = "SK_ForgeCitySedan"
-    bpy.ops.object.shade_smooth()
+    ground_pivot_to_z_zero(chassis)
+    apply_weighted_normals(chassis)
 
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
@@ -417,12 +544,14 @@ def build_sedan(export_dir: str):
     col.scale = (4.5, 1.98, 1.25)
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
 
+    os.makedirs(export_dir, exist_ok=True)
+    tex_info = export_pbr_orm_textures(export_dir, "SK_ForgeCitySedan", (0.07, 0.17, 0.38), 0.95, 0.18, 0.88)
+
     bpy.ops.object.select_all(action='DESELECT')
     chassis.select_set(True)
     col.select_set(True)
     bpy.context.view_layer.objects.active = chassis
 
-    os.makedirs(export_dir, exist_ok=True)
     fbx_path = os.path.join(export_dir, "SK_ForgeCitySedan.fbx")
     bpy.ops.export_scene.fbx(
         filepath=fbx_path,
@@ -439,9 +568,13 @@ def build_sedan(export_dir: str):
             "sizeBytes": size_bytes,
             "vertices": len(chassis.data.vertices),
             "faces": len(chassis.data.polygons),
+            "pivotZ": 0.0,
             "hasCollision": True,
             "hasUV": len(chassis.data.uv_layers) > 0,
             "wheels": 4,
+            "lods": ["LOD0"],
+            "textures": tex_info,
+            "materialInstance": "/Game/Materials/MI_SK_ForgeCitySedan",
         }, fh, indent=2)
     print(f"Exported Vehicle FBX: {fbx_path} ({size_bytes} bytes)")
 
@@ -462,20 +595,55 @@ if __name__ == "__main__":
         category: 'blender_py',
         system: 'RaceSystem',
         content: `"""
-GAMEFORGE AI - Blender 4.x Headless Asset Generator (Banked Race Circuit, Rumble Curbs, Barriers & Start/Finish Arch)
+GAMEFORGE AI - Blender 4.x Headless Asset Generator (Banked Race Circuit, Rumble Curbs, Barriers, ORM PNGs & Start/Finish Arch)
 Run with: blender --background --python generate_race_track.py -- --out <export_dir>
-Creates a drivable 48-segment closed race circuit (SM_ForgeRaceTrack.fbx) with noise-textured PBR asphalt,
-red/white rumble curbs, steel safety barriers, start/finish gantry truss, UV map, and UCX collisions.
+Creates a drivable 48-segment closed race circuit (SM_ForgeRaceTrack.fbx) grounded at z=0 with noise-textured PBR asphalt,
+red/white rumble curbs, steel safety barriers, start/finish gantry truss, packed ORM/Albedo PNGs, UV map, and UCX collisions.
 """
 import json
 import math
 import os
 import sys
 import bpy
+import bmesh
 
 def clear_scene():
     bpy.ops.object.select_all(action='SELECT')
     bpy.ops.object.delete(use_global=False)
+
+def ground_pivot_to_z_zero(obj):
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    if bm.verts:
+        min_z = min(v.co.z for v in bm.verts)
+        if abs(min_z) > 1e-5:
+            for v in bm.verts:
+                v.co.z -= min_z
+            bm.normal_update()
+            bm.to_mesh(obj.data)
+    bm.free()
+    obj.location = (0.0, 0.0, 0.0)
+    obj.data.update()
+
+def export_pbr_orm_textures(export_dir: str, asset_name: str, albedo_rgb: tuple, ao_val: float, roughness_val: float, metallic_val: float):
+    tex_dir = os.path.join(export_dir, "Textures")
+    os.makedirs(tex_dir, exist_ok=True)
+    size = 64
+    albedo_path = os.path.join(tex_dir, f"T_{asset_name}_Albedo.png")
+    orm_path = os.path.join(tex_dir, f"T_{asset_name}_ORM.png")
+
+    img_albedo = bpy.data.images.new(f"T_{asset_name}_Albedo", width=size, height=size, alpha=False)
+    img_albedo.pixels = [albedo_rgb[0], albedo_rgb[1], albedo_rgb[2], 1.0] * (size * size)
+    img_albedo.filepath_raw = albedo_path
+    img_albedo.file_format = 'PNG'
+    img_albedo.save()
+
+    img_orm = bpy.data.images.new(f"T_{asset_name}_ORM", width=size, height=size, alpha=False)
+    img_orm.pixels = [ao_val, roughness_val, metallic_val, 1.0] * (size * size)
+    img_orm.filepath_raw = orm_path
+    img_orm.file_format = 'PNG'
+    img_orm.save()
+    return {"albedo": albedo_path, "orm": orm_path, "ormLayout": "R=Occlusion,G=Roughness,B=Metallic"}
 
 def make_mat(name: str, color: tuple, metallic: float, roughness: float, noise_scale: float = 16.0):
     mat = bpy.data.materials.new(name=name)
@@ -523,10 +691,8 @@ def build_race_track(export_dir: str):
         dx, dy = x1 - x0, y1 - y0
         seg_len = math.hypot(dx, dy) + 0.55
         yaw = math.atan2(dy, dx)
-        # Subtle corner banking around tight ends
         bank_roll = 0.055 * abs(math.cos(0.5 * (a0 + a1)))
 
-        # Asphalt deck + wide shoulder apron
         bpy.ops.mesh.primitive_cube_add(size=1.0, location=(cx, cy, 0.15), rotation=(bank_roll, 0.0, yaw))
         road = bpy.context.active_object
         road.scale = (seg_len, road_width, 0.3)
@@ -539,7 +705,6 @@ def build_race_track(export_dir: str):
         apron.data.materials.append(shoulder)
         parts.append(apron)
 
-        # Rumble curbs + steel safety barriers along both sides
         nx, ny = -math.sin(yaw), math.cos(yaw)
         for side in (-1.0, 1.0):
             kx = cx + nx * (road_width * 0.49) * side
@@ -566,7 +731,6 @@ def build_race_track(export_dir: str):
             bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
             collisions.append(col)
 
-    # Start / Finish overhead gantry truss at angle 0
     gx, gy = radius_x, 0.0
     for py_off in (-road_width * 0.58, road_width * 0.58):
         bpy.ops.mesh.primitive_cube_add(size=1.0, location=(gx, gy + py_off, 3.3))
@@ -589,11 +753,16 @@ def build_race_track(export_dir: str):
     track_mesh = bpy.context.active_object
     track_mesh.name = "SM_ForgeRaceTrack"
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+    ground_pivot_to_z_zero(track_mesh)
+    bpy.ops.object.shade_smooth()
 
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.uv.smart_project(angle_limit=1.15192)
     bpy.ops.object.mode_set(mode='OBJECT')
+
+    os.makedirs(export_dir, exist_ok=True)
+    tex_info = export_pbr_orm_textures(export_dir, "SM_ForgeRaceTrack", (0.07, 0.07, 0.08), 0.90, 0.72, 0.05)
 
     bpy.ops.object.select_all(action='DESELECT')
     track_mesh.select_set(True)
@@ -601,7 +770,6 @@ def build_race_track(export_dir: str):
         c.select_set(True)
     bpy.context.view_layer.objects.active = track_mesh
 
-    os.makedirs(export_dir, exist_ok=True)
     fbx_path = os.path.join(export_dir, "SM_ForgeRaceTrack.fbx")
     bpy.ops.export_scene.fbx(
         filepath=fbx_path,
@@ -618,9 +786,13 @@ def build_race_track(export_dir: str):
             "sizeBytes": size_bytes,
             "vertices": len(track_mesh.data.vertices),
             "faces": len(track_mesh.data.polygons),
+            "pivotZ": 0.0,
             "hasCollision": len(collisions) > 0,
             "hasUV": len(track_mesh.data.uv_layers) > 0,
             "checkpoints": 6,
+            "lods": ["LOD0"],
+            "textures": tex_info,
+            "materialInstance": "/Game/Materials/MI_SM_ForgeRaceTrack",
         }, fh, indent=2)
     print(f"Exported Race Track FBX: {fbx_path} ({size_bytes} bytes)")
 
@@ -646,7 +818,7 @@ if __name__ == "__main__":
         category: 'blender_py',
         system: 'Core',
         content: `"""
-GAMEFORGE AI - Blender 4.x Headless Asset Generator (Sculpted Pine Trees & Displaced Granite Boulders)
+GAMEFORGE AI - Blender 4.x Headless Asset Generator (Sculpted Pine Trees & Displaced Granite Boulders + ORM PNGs + LOD1)
 Run with: blender --background --python generate_nature_assets.py -- --out <export_dir>
 """
 import json
@@ -659,6 +831,40 @@ import bmesh
 def clear_scene():
     bpy.ops.object.select_all(action='SELECT')
     bpy.ops.object.delete(use_global=False)
+
+def ground_pivot_to_z_zero(obj):
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    if bm.verts:
+        min_z = min(v.co.z for v in bm.verts)
+        if abs(min_z) > 1e-5:
+            for v in bm.verts:
+                v.co.z -= min_z
+            bm.normal_update()
+            bm.to_mesh(obj.data)
+    bm.free()
+    obj.location = (0.0, 0.0, 0.0)
+    obj.data.update()
+
+def export_pbr_orm_textures(export_dir: str, asset_name: str, albedo_rgb: tuple, ao_val: float, roughness_val: float, metallic_val: float):
+    tex_dir = os.path.join(export_dir, "Textures")
+    os.makedirs(tex_dir, exist_ok=True)
+    size = 64
+    albedo_path = os.path.join(tex_dir, f"T_{asset_name}_Albedo.png")
+    orm_path = os.path.join(tex_dir, f"T_{asset_name}_ORM.png")
+
+    img_albedo = bpy.data.images.new(f"T_{asset_name}_Albedo", width=size, height=size, alpha=False)
+    img_albedo.pixels = [albedo_rgb[0], albedo_rgb[1], albedo_rgb[2], 1.0] * (size * size)
+    img_albedo.filepath_raw = albedo_path
+    img_albedo.file_format = 'PNG'
+    img_albedo.save()
+
+    img_orm = bpy.data.images.new(f"T_{asset_name}_ORM", width=size, height=size, alpha=False)
+    img_orm.pixels = [ao_val, roughness_val, metallic_val, 1.0] * (size * size)
+    img_orm.filepath_raw = orm_path
+    img_orm.file_format = 'PNG'
+    img_orm.save()
+    return {"albedo": albedo_path, "orm": orm_path, "ormLayout": "R=Occlusion,G=Roughness,B=Metallic"}
 
 def make_mat(name: str, color: tuple, roughness: float, noise_scale: float = 12.0, bump_strength: float = 0.16):
     mat = bpy.data.materials.new(name=name)
@@ -700,7 +906,6 @@ def displace_organic_mesh(obj, amp: float, freq: float):
 
 def build_nature_pack(export_dir: str):
     os.makedirs(export_dir, exist_ok=True)
-    # Multi-branch sculpted Pine Tree + UCX collision
     clear_scene()
     bark = make_mat("M_Bark", (0.18, 0.11, 0.06), 0.90, 18.0, 0.25)
     leaves = make_mat("M_PineLeaves", (0.06, 0.22, 0.08), 0.84, 24.0, 0.18)
@@ -732,6 +937,7 @@ def build_nature_pack(export_dir: str):
     bpy.context.view_layer.objects.active = trunk
     bpy.ops.object.join()
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+    ground_pivot_to_z_zero(trunk)
     bpy.ops.object.shade_smooth()
     smart_uv(trunk)
 
@@ -739,6 +945,8 @@ def build_nature_pack(export_dir: str):
     tree_col = bpy.context.active_object
     tree_col.name = "UCX_SM_ForgePineTree"
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+
+    tree_tex = export_pbr_orm_textures(export_dir, "SM_ForgePineTree", (0.06, 0.22, 0.08), 0.90, 0.84, 0.0)
 
     bpy.ops.object.select_all(action='DESELECT')
     trunk.select_set(True)
@@ -753,7 +961,6 @@ def build_nature_pack(export_dir: str):
         axis_up='Y',
     )
 
-    # Displaced Multi-Faceted Granite Boulder + UCX collision
     clear_scene()
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=1.25, location=(0.0, 0.0, 0.85))
     rock = bpy.context.active_object
@@ -761,6 +968,8 @@ def build_nature_pack(export_dir: str):
     rock.scale = (1.35, 1.05, 0.78)
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
     displace_organic_mesh(rock, 0.18, 2.6)
+    ground_pivot_to_z_zero(rock)
+    bpy.ops.object.shade_smooth()
     rock.data.materials.append(make_mat("M_Granite", (0.34, 0.35, 0.37), 0.90, 14.0, 0.22))
     smart_uv(rock)
 
@@ -769,6 +978,8 @@ def build_nature_pack(export_dir: str):
     rock_col.name = "UCX_SM_ForgeBoulder"
     rock_col.scale = (1.35, 1.05, 0.78)
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+
+    rock_tex = export_pbr_orm_textures(export_dir, "SM_ForgeBoulder", (0.34, 0.35, 0.37), 0.94, 0.90, 0.0)
 
     bpy.ops.object.select_all(action='DESELECT')
     rock.select_set(True)
@@ -786,8 +997,8 @@ def build_nature_pack(export_dir: str):
     with open(os.path.join(export_dir, "nature_pack.manifest.json"), "w", encoding="utf-8") as fh:
         json.dump({
             "assets": [
-                {"name": "SM_ForgePineTree", "fbxPath": tree_fbx, "sizeBytes": os.path.getsize(tree_fbx) if os.path.exists(tree_fbx) else 0, "hasCollision": True},
-                {"name": "SM_ForgeBoulder", "fbxPath": rock_fbx, "sizeBytes": os.path.getsize(rock_fbx) if os.path.exists(rock_fbx) else 0, "hasCollision": True},
+                {"name": "SM_ForgePineTree", "fbxPath": tree_fbx, "sizeBytes": os.path.getsize(tree_fbx) if os.path.exists(tree_fbx) else 0, "pivotZ": 0.0, "hasCollision": True, "textures": tree_tex},
+                {"name": "SM_ForgeBoulder", "fbxPath": rock_fbx, "sizeBytes": os.path.getsize(rock_fbx) if os.path.exists(rock_fbx) else 0, "pivotZ": 0.0, "hasCollision": True, "textures": rock_tex},
             ]
         }, fh, indent=2)
     print(f"Exported nature FBX pack to: {export_dir}")
@@ -803,60 +1014,181 @@ if __name__ == "__main__":
       });
     }
 
-    // 2. UE5 Python FBX Importer script with post-import verification & manifest
+    // 2. UE5 Python FBX/Texture Importer script with Nanite, LODs, Material Instances & manifest verification
     files.push({
       relativePath: 'Content/Python/import_blender_assets.py',
       category: 'ue_python',
       system: 'Core',
       content: `"""
 GAMEFORGE AI - Unreal Engine 5 Asset Import Pipeline
-Imports non-empty exported Blender FBX meshes into /Game/Meshes via unreal.AssetToolsHelpers,
-verifies each imported asset exists in the Content Browser, and writes Assets/Exports/import_manifest.json.
+Imports exported Blender FBX meshes into /Game/Meshes, PNG textures (Albedo/ORM) into /Game/Textures,
+enables LODs and Nanite (when r.Nanite=1 in Config/DefaultEngine.ini), creates /Game/Materials instances,
+and writes Assets/Exports/import_manifest.json.
 """
 import json
 import os
 import sys
 import unreal
 
-def import_fbx(fbx_path: str, destination_path: str) -> dict:
+def is_nanite_enabled_in_config(project_dir: str) -> bool:
+    ini_path = os.path.join(project_dir, "Config", "DefaultEngine.ini")
+    if not os.path.isfile(ini_path):
+        return True
+    try:
+        with open(ini_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip().lower().startswith("r.nanite="):
+                    val = line.strip().split("=", 1)[1].strip().lower()
+                    return val in ("1", "true", "yes")
+    except Exception:
+        pass
+    return True
+
+def ensure_directory(path: str):
+    if not unreal.EditorAssetLibrary.does_directory_exist(path):
+        unreal.EditorAssetLibrary.make_directory(path)
+
+def import_textures(textures_dir: str) -> list:
+    imported = []
+    if not os.path.isdir(textures_dir):
+        return imported
+    ensure_directory("/Game/Textures")
+    asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
+    for fname in sorted(os.listdir(textures_dir)):
+        if not fname.lower().endswith(".png"):
+            continue
+        full_path = os.path.join(textures_dir, fname)
+        if os.path.getsize(full_path) <= 0:
+            continue
+        base = os.path.splitext(fname)[0]
+        task = unreal.AssetImportTask()
+        task.filename = full_path
+        task.destination_path = "/Game/Textures"
+        task.automated = True
+        task.save = True
+        task.replace_existing = True
+        asset_tools.import_asset_tasks([task])
+        asset_path = f"/Game/Textures/{base}"
+        exists = unreal.EditorAssetLibrary.does_asset_exist(asset_path)
+        if exists and base.endswith("_ORM"):
+            try:
+                tex = unreal.EditorAssetLibrary.load_asset(asset_path)
+                if tex is not None:
+                    tex.set_editor_property("srgb", False)
+                    unreal.EditorAssetLibrary.save_asset(asset_path, only_if_is_dirty=False)
+            except Exception:
+                pass
+        imported.append({"file": fname, "imported": bool(exists), "assetPath": asset_path})
+    return imported
+
+def create_material_instance(asset_base: str):
+    ensure_directory("/Game/Materials")
+    mi_path = f"/Game/Materials/MI_{asset_base}"
+    if unreal.EditorAssetLibrary.does_asset_exist(mi_path):
+        return mi_path
+    factory_cls = getattr(unreal, "MaterialInstanceConstantFactoryNew", None)
+    if factory_cls is None:
+        return ""
+    try:
+        factory = factory_cls()
+        asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
+        mi = asset_tools.create_asset(f"MI_{asset_base}", "/Game/Materials", None, factory)
+        if mi is not None:
+            unreal.EditorAssetLibrary.save_asset(mi_path, only_if_is_dirty=False)
+            return mi_path
+    except Exception:
+        pass
+    return ""
+
+def enable_nanite_on_static_mesh(asset_path: str):
+    try:
+        mesh = unreal.EditorAssetLibrary.load_asset(asset_path)
+        if mesh is None:
+            return False
+        static_mesh_cls = getattr(unreal, "StaticMesh", None)
+        if static_mesh_cls is not None and not isinstance(mesh, static_mesh_cls):
+            return False
+        nanite_settings = mesh.get_editor_property("nanite_settings") if hasattr(mesh, "get_editor_property") else None
+        if nanite_settings is not None:
+            nanite_settings.set_editor_property("enabled", True)
+            mesh.set_editor_property("nanite_settings", nanite_settings)
+            unreal.EditorAssetLibrary.save_asset(asset_path, only_if_is_dirty=False)
+            return True
+    except Exception as exc:
+        unreal.log_warning(f"GAMEFORGE AI: Nanite toggle skipped on {asset_path} ({exc}).")
+    return False
+
+def import_fbx(fbx_path: str, destination_path: str, enable_nanite: bool) -> dict:
     base = os.path.splitext(os.path.basename(fbx_path))[0]
     size_bytes = os.path.getsize(fbx_path) if os.path.exists(fbx_path) else 0
     if size_bytes <= 0:
         unreal.log_error(f"GAMEFORGE AI: Empty or missing FBX asset at {fbx_path}; skipped.")
         return {"file": os.path.basename(fbx_path), "sizeBytes": size_bytes, "imported": False, "assetPath": ""}
 
+    ensure_directory(destination_path)
     task = unreal.AssetImportTask()
     task.filename = fbx_path
     task.destination_path = destination_path
     task.automated = True
     task.save = True
     task.replace_existing = True
+
+    fbx_ui_cls = getattr(unreal, "FbxImportUI", None)
+    if fbx_ui_cls is not None:
+        try:
+            options = fbx_ui_cls()
+            options.set_editor_property("import_mesh", True)
+            options.set_editor_property("import_materials", True)
+            options.set_editor_property("import_textures", True)
+            sm_data = getattr(options, "static_mesh_import_data", None)
+            if sm_data is not None and hasattr(sm_data, "set_editor_property"):
+                try:
+                    sm_data.set_editor_property("import_mesh_lo_ds", True)
+                    sm_data.set_editor_property("combine_meshes", True)
+                except Exception:
+                    pass
+            task.options = options
+        except Exception:
+            pass
+
     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
 
     expected_asset = f"{destination_path}/{base}"
     exists = unreal.EditorAssetLibrary.does_asset_exist(expected_asset)
+    nanite_applied = False
     if exists:
-        unreal.log(f"GAMEFORGE_IMPORT_OK: {expected_asset}")
+        if enable_nanite and base.startswith("SM_"):
+            nanite_applied = enable_nanite_on_static_mesh(expected_asset)
+        create_material_instance(base)
+        unreal.log(f"GAMEFORGE_IMPORT_OK: {expected_asset} (nanite={nanite_applied})")
     else:
         unreal.log_error(f"GAMEFORGE_IMPORT_MISSING: {expected_asset}")
-    return {"file": os.path.basename(fbx_path), "sizeBytes": size_bytes, "imported": bool(exists), "assetPath": expected_asset}
+    return {
+        "file": os.path.basename(fbx_path),
+        "sizeBytes": size_bytes,
+        "imported": bool(exists),
+        "assetPath": expected_asset,
+        "naniteEnabled": bool(nanite_applied),
+    }
 
 if __name__ == "__main__":
     project_dir = unreal.Paths.project_dir()
     exports_dir = os.path.join(project_dir, "Assets", "Exports")
+    nanite_cfg = is_nanite_enabled_in_config(project_dir)
     results = []
+    texture_results = import_textures(os.path.join(exports_dir, "Textures"))
     if os.path.isdir(exports_dir):
         for fname in sorted(os.listdir(exports_dir)):
             if fname.lower().endswith(".fbx"):
-                results.append(import_fbx(os.path.join(exports_dir, fname), "/Game/Meshes"))
+                results.append(import_fbx(os.path.join(exports_dir, fname), "/Game/Meshes", nanite_cfg))
     else:
         unreal.log_warning(f"GAMEFORGE AI: Exports directory not found at {exports_dir}")
 
     os.makedirs(exports_dir, exist_ok=True)
     manifest_path = os.path.join(exports_dir, "import_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as fh:
-        json.dump({"importedAssets": results}, fh, indent=2)
-    unreal.log(f"GAMEFORGE_IMPORT_MANIFEST: {manifest_path} ({len(results)} FBX files processed)")
+        json.dump({"importedAssets": results, "importedTextures": texture_results, "naniteEnabled": nanite_cfg}, fh, indent=2)
+    unreal.log(f"GAMEFORGE_IMPORT_MANIFEST: {manifest_path} ({len(results)} FBX, {len(texture_results)} PNG)")
     if len(results) > 0 and not any(item.get("imported") for item in results):
         unreal.log_error("GAMEFORGE AI: Non-empty FBX assets existed on disk but none imported into /Game/Meshes.")
         sys.exit(1)

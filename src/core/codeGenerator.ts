@@ -23,25 +23,205 @@ function stripMarkdownCodeFences(raw: string): string {
 }
 
 function containsForbiddenStubMarkers(content: string): boolean {
-  return /\b(?:TODO|FIXME|PLACEHOLDER_STUB|NOT_IMPLEMENTED_STUB)\b|\/\/\s*\.\.\./i.test(content);
+  return (
+    /\b(?:TODO|FIXME|PLACEHOLDER_STUB|NOT_IMPLEMENTED_STUB)\b/i.test(content) ||
+    /\/\/\s*(?:\.\.\.|stub\b|placeholder\b|implement\s*me\b)/i.test(content)
+  );
 }
 
+const VALID_UE5_SINGLE_HEADERS = new Set([
+  'CoreMinimal.h',
+  'Engine.h',
+  'EngineMinimal.h',
+  'EnhancedInputComponent.h',
+  'EnhancedInputSubsystems.h',
+  'InputActionValue.h',
+  'InputMappingContext.h',
+  'InputAction.h',
+  'AIController.h',
+  'NavigationSystem.h',
+  'WheeledVehiclePawn.h',
+  'ChaosWheeledVehicleMovementComponent.h',
+  'ChaosVehicleMovementComponent.h',
+  'FunctionalTest.h',
+  'DrawDebugHelpers.h',
+  'TimerManager.h',
+  'NiagaraFunctionLibrary.h',
+  'NiagaraComponent.h',
+  'NiagaraSystem.h',
+  'Landscape.h',
+  'LandscapeProxy.h',
+  'InstancedFoliageActor.h',
+  'FoliageType.h',
+]);
+
+const VALID_UE5_INCLUDE_PREFIXES = new Set([
+  'GameFramework',
+  'Components',
+  'Kismet',
+  'Engine',
+  'Materials',
+  'Blueprint',
+  'Animation',
+  'Sound',
+  'Particles',
+  'PhysicsEngine',
+  'PhysicalMaterials',
+  'Perception',
+  'BehaviorTree',
+  'Tasks',
+  'Navigation',
+  'NavMesh',
+  'EnvironmentQuery',
+  'ChaosVehicles',
+  'Niagara',
+  'Landscape',
+  'Foliage',
+  'Rendering',
+  'Widgets',
+  'Modules',
+  'Misc',
+  'HAL',
+  'Math',
+  'Containers',
+  'UObject',
+  'Templates',
+  'Internationalization',
+  'Serialization',
+  'AssetRegistry',
+  'Audio',
+  'Camera',
+  'Styling',
+  'Types',
+  'Subsystems',
+  'Net',
+  'Slate',
+  'SlateCore',
+  'Input',
+  'GenericPlatform',
+  'Algo',
+]);
+
 function hasDanglingLocalIncludes(content: string, knownHeaders: Set<string>, mod: string): boolean {
-  const localIncludes = [...content.matchAll(/^#include\s+"([^"]+\.h)"/gm)].map((m) => m[1]);
+  const localIncludes = [...content.matchAll(/^#include\s+"([^"]+)"/gm)].map((m) => m[1]);
   for (const inc of localIncludes) {
-    if (inc.endsWith('.generated.h')) continue;
-    // Standard UE5 engine headers always include subdirectories (e.g. Components/ActorComponent.h, Kismet/...) or CoreMinimal.h
-    if (inc === 'CoreMinimal.h' || inc === `${mod}.h` || inc.includes('/')) continue;
-    if (knownHeaders.has(inc)) continue;
-    // Reject hallucinated single-filename local headers not present in our module
-    if (/^(Forge|Test|Custom|Game|Player|Enemy|Weapon|Item)/i.test(inc)) {
+    if (!inc.endsWith('.h') || /[\s\\<>]/.test(inc)) {
       return true;
     }
+    if (inc.endsWith('.generated.h')) continue;
+    if (inc === `${mod}.h` || knownHeaders.has(inc)) continue;
+    if (inc.includes('/')) {
+      const topFolder = inc.split('/')[0];
+      if (!VALID_UE5_INCLUDE_PREFIXES.has(topFolder)) {
+        return true;
+      }
+      continue;
+    }
+    if (VALID_UE5_SINGLE_HEADERS.has(inc)) continue;
+    // Reject hallucinated single-filename headers not in our module or standard UE5 header whitelist
+    return true;
   }
   return false;
 }
 
-function validateGeneratedUeHeader(content: string, baseName: string): boolean {
+const MODULE_DETECTION_RULES: Array<{ moduleName: string; patterns: RegExp[] }> = [
+  {
+    moduleName: 'EnhancedInput',
+    patterns: [/#include\s+"EnhancedInput/, /#include\s+"InputActionValue\.h"/, /\bUEnhancedInputComponent\b/],
+  },
+  {
+    moduleName: 'ChaosVehicles',
+    patterns: [/#include\s+"(?:WheeledVehiclePawn|ChaosWheeledVehicle|ChaosVehicle)/, /\bAWheeledVehiclePawn\b/, /\bUChaosWheeledVehicleMovementComponent\b/],
+  },
+  {
+    moduleName: 'PhysicsCore',
+    patterns: [/#include\s+"PhysicalMaterials\//, /#include\s+"ChaosWheeledVehicle/, /\bUPhysicalMaterial\b/],
+  },
+  {
+    moduleName: 'Niagara',
+    patterns: [/#include\s+"Niagara/, /\bUNiagaraFunctionLibrary\b/, /\bUNiagaraComponent\b/],
+  },
+  {
+    moduleName: 'AIModule',
+    patterns: [/#include\s+"(?:AIController\.h|Perception\/|BehaviorTree\/)/, /\bAAIController\b/, /\bUAIPerceptionComponent\b/],
+  },
+  {
+    moduleName: 'NavigationSystem',
+    patterns: [/#include\s+"(?:NavigationSystem\.h|NavMesh\/|NavAreas\/)/, /\bUNavigationSystemV1\b/],
+  },
+  {
+    moduleName: 'UMG',
+    patterns: [/#include\s+"(?:Blueprint\/UserWidget\.h|Components\/(?:Widget|TextBlock|Button|ProgressBar|CanvasPanel)\.h)"/, /\bUUserWidget\b/],
+  },
+  {
+    moduleName: 'Landscape',
+    patterns: [/#include\s+"Landscape(?:Proxy)?\.h"/, /\bALandscape\b/],
+  },
+  {
+    moduleName: 'Foliage',
+    patterns: [/#include\s+"(?:InstancedFoliageActor|FoliageType)\.h"/, /\bAInstancedFoliageActor\b/],
+  },
+];
+
+export function inferRequiredUeModulesFromFiles(files: GeneratedProjectFile[]): string[] {
+  const detected = new Set<string>();
+  const cppCorpus = files
+    .filter((f) => f.category === 'cpp_header' || f.category === 'cpp_source' || f.category === 'test')
+    .map((f) => f.content)
+    .join('\n');
+
+  for (const rule of MODULE_DETECTION_RULES) {
+    if (rule.patterns.some((re) => re.test(cppCorpus))) {
+      detected.add(rule.moduleName);
+    }
+  }
+  return Array.from(detected);
+}
+
+export function syncBuildCsDependencies(files: GeneratedProjectFile[]): GeneratedProjectFile[] {
+  const required = inferRequiredUeModulesFromFiles(files);
+  if (required.length === 0) return files;
+
+  return files.map((file) => {
+    if (file.category !== 'build_cs' || !file.relativePath.endsWith('.Build.cs')) {
+      return file;
+    }
+
+    const blockRegex = /(PublicDependencyModuleNames\.AddRange\s*\(\s*new\s+string\[\]\s*\{)([\s\S]*?)(\}\s*\)\s*;)/m;
+    const match = file.content.match(blockRegex);
+    if (!match) {
+      return file;
+    }
+
+    const existingBody = match[2];
+    const existingModules = new Set(
+      [...existingBody.matchAll(/"([A-Za-z0-9_]+)"/g)].map((m) => m[1]),
+    );
+    const missing = required.filter((modName) => !existingModules.has(modName));
+    if (missing.length === 0) {
+      return file;
+    }
+
+    const updatedEntries = [...Array.from(existingModules), ...missing]
+      .map((m) => `"${m}"`)
+      .join(',\n\t\t\t');
+    const updatedContent = file.content.replace(
+      blockRegex,
+      `$1\n\t\t\t${updatedEntries}\n\t\t$3`,
+    );
+    return {
+      ...file,
+      content: updatedContent,
+    };
+  });
+}
+
+function validateGeneratedUeHeader(
+  content: string,
+  baseName: string,
+  knownHeaders?: Set<string>,
+  mod?: string,
+): boolean {
   if (containsForbiddenStubMarkers(content)) return false;
   const open = (content.match(/\{/g) ?? []).length;
   const close = (content.match(/\}/g) ?? []).length;
@@ -50,6 +230,9 @@ function validateGeneratedUeHeader(content: string, baseName: string): boolean {
   if (!content.includes(`#include "${baseName}.generated.h"`)) return false;
   if (!/\b(UCLASS|USTRUCT|UENUM)\s*\(/.test(content)) return false;
   if (/\bUCLASS\s*\(/.test(content) && !content.includes('GENERATED_BODY()')) return false;
+  if (knownHeaders && mod && hasDanglingLocalIncludes(content, knownHeaders, mod)) {
+    return false;
+  }
   const includes = [...content.matchAll(/^#include\s+"([^"]+)"/gm)].map((m) => m[1]);
   return includes[includes.length - 1] === `${baseName}.generated.h`;
 }
@@ -1944,8 +2127,8 @@ ${
             };
             const hCode = stripMarkdownCodeFences(parsed.headerCode ?? '');
             const cppCode = stripMarkdownCodeFences(parsed.cppCode ?? '');
-            if (!validateGeneratedUeHeader(hCode, 'ForgePromptGameplayExtension')) {
-              lastErr = 'Header failed UE5 UHT / brace / .generated.h / stub validation';
+            if (!validateGeneratedUeHeader(hCode, 'ForgePromptGameplayExtension', knownHeaders, mod)) {
+              lastErr = 'Header failed UE5 UHT / brace / .generated.h / stub / include validation';
               continue;
             }
             if (!validateGeneratedUeCpp(cppCode, 'ForgePromptGameplayExtension.h', knownHeaders, mod)) {
@@ -1977,7 +2160,7 @@ ${
                 const eh = stripMarkdownCodeFences(extra.headerCode ?? '');
                 const ec = stripMarkdownCodeFences(extra.cppCode ?? '');
                 if (
-                  validateGeneratedUeHeader(eh, rawBase) &&
+                  validateGeneratedUeHeader(eh, rawBase, extraKnownHeaders, mod) &&
                   validateGeneratedUeCpp(ec, `${rawBase}.h`, extraKnownHeaders, mod)
                 ) {
                   const ehPath = `Source/${mod}/Public/${rawBase}.h`;

@@ -12,7 +12,7 @@ import {
 import { AssetPipeline } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
 import { BuildManager, type DetectedToolchain } from './buildManager';
-import { CodeGenerationEngine } from './codeGenerator';
+import { CodeGenerationEngine, syncBuildCsDependencies } from './codeGenerator';
 import { ErrorRepairEngine } from './errorRepairEngine';
 import { ExportManager } from './exportManager';
 import { HardwareDetector } from './hardwareDetector';
@@ -880,9 +880,12 @@ export class ApplicationCore {
       updateStep(3, 'completed', `${plan.subsystems.length} subsystems across ${plan.phases.length} phases`);
       updatePhase('PLAN', 'completed', `${plan.subsystems.length} subsystems · ${plan.phases.length} build phases`);
 
-      // PHASE 3 — PROJECT (dynamic UE5 version)
+      // PHASE 3 — PROJECT (dynamic UE5 version & Lumen/Nanite vs Economy/VRAM fallback)
       assertNotAborted(params.signal);
-      const baseFiles = this.unrealGenerator.generateBaseProject(spec, toolchain.unrealVersion);
+      const baseFiles = this.unrealGenerator.generateBaseProject(spec, toolchain.unrealVersion, {
+        economyMode: Boolean(params.economyMode),
+        vramGb: hw.vramGb,
+      });
       updateStep(4, 'completed', `${spec.projectName}.uproject (UE ${toolchain.unrealVersion ?? '5.4 target'})`);
       updateStep(5, 'completed', `Target.cs, Build.cs, DefaultEngine/Game/Input/Editor.ini, GDD/TDD`);
       updatePhase('PROJECT', 'completed', `${spec.projectName}.uproject + configs + GDD/TDD`);
@@ -921,7 +924,7 @@ export class ApplicationCore {
         log(`Asset Coder AI [${assetResult.aiCall.task}]: ${assetResult.aiCall.status}${assetResult.aiCall.error ? ` — ${assetResult.aiCall.error}` : ''}`);
       }
       updateStep(7, 'completed', `${assetResult.files.length} Blender/UE5 asset scripts prepared`);
-      let allFiles = [...baseFiles, ...codeResult.files, ...assetResult.files];
+      let allFiles = syncBuildCsDependencies([...baseFiles, ...codeResult.files, ...assetResult.files]);
       updateStep(8, 'completed', `Cross-referenced GameMode, PlayerController, Character/Vehicle & subsystems`);
       updatePhase('GAMEPLAY', 'completed', `${codeResult.files.length} C++ files wired across ${spec.requiredSubsystems.length} subsystems`);
 
@@ -948,7 +951,7 @@ export class ApplicationCore {
           }),
           params.signal,
         );
-        allFiles = repaired.files;
+        allFiles = syncBuildCsDependencies(repaired.files);
         qaReport = repaired.report;
         backups = repaired.backups;
         aiCalls.push(...repaired.aiCalls);
@@ -1153,7 +1156,7 @@ export class ApplicationCore {
               }),
               params.signal,
             );
-            allFiles = repairedUbt.files;
+            allFiles = syncBuildCsDependencies(repairedUbt.files);
             qaReport = repairedUbt.report;
             backups = [...backups, ...repairedUbt.backups];
             aiCalls.push(...repairedUbt.aiCalls);

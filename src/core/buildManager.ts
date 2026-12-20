@@ -317,6 +317,39 @@ export class BuildManager {
     };
   }
 
+  async validatePythonAst(
+    scriptPath: string,
+    signal?: AbortSignal,
+  ): Promise<{ checked: boolean; valid: boolean; error?: string }> {
+    const astOneLiner =
+      'import ast, sys; ast.parse(open(sys.argv[1], "r", encoding="utf-8").read())';
+    for (const pyBin of ['python3', 'python']) {
+      try {
+        await execFileWithAbort(pyBin, ['-c', astOneLiner, scriptPath], {
+          timeoutMs: 5000,
+          signal,
+        });
+        return { checked: true, valid: true };
+      } catch (err) {
+        if (signal?.aborted) {
+          throw createBuildAbortError();
+        }
+        const execErr = err as { stderr?: string; stdout?: string; message?: string };
+        const msg = `${execErr.stderr ?? ''}\n${execErr.stdout ?? ''}\n${execErr.message ?? ''}`.trim();
+        // If this python binary is missing on host, try next candidate
+        if (/ENOENT|not recognized|not found|No such file/i.test(msg)) {
+          continue;
+        }
+        return {
+          checked: true,
+          valid: false,
+          error: msg || 'Python ast.parse syntax validation failed.',
+        };
+      }
+    }
+    return { checked: false, valid: true };
+  }
+
   async runBlenderScript(
     blenderPath: string | null,
     scriptPath: string,
@@ -332,6 +365,16 @@ export class BuildManager {
           : `Blender script not found: ${scriptPath}`,
       };
     }
+
+    const astCheck = await this.validatePythonAst(scriptPath, signal);
+    if (!astCheck.valid) {
+      return {
+        executed: false,
+        success: false,
+        output: `Python ast.parse pre-check failed for ${path.basename(scriptPath)}: ${astCheck.error ?? 'SyntaxError'}`,
+      };
+    }
+
     fs.mkdirSync(exportDir, { recursive: true });
     try {
       const { stdout, stderr } = await execFileWithAbort(

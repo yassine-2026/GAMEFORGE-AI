@@ -700,8 +700,14 @@ export class PromptUnderstandingEngine {
       const mappedTo: string[] = [];
       let unimplemented = false;
 
+      let unimplementedLabel = '';
+
       if (/متعدد\s*اللاعبين|أونلاين|جماعي|multiplayer|multijoueur/i.test(req)) {
         unimplemented = true;
+        unimplementedLabel = 'Multiplayer (not implemented in current local template)';
+      } else if (/mocap|motion\s*capture|custom\s*sculpted|metahuman/i.test(req)) {
+        unimplemented = true;
+        unimplementedLabel = 'External licensed Fab/Marketplace/CC0/MetaHuman or mocap asset required (not synthesized locally)';
       }
       if (/مدينة|city|ville|عالم|open\s*world|monde|طرق|شوارع|roads?|streets?|routes?/i.test(req)) {
         mappedTo.push(...spec.environments.map((e) => e.name));
@@ -762,7 +768,7 @@ export class PromptUnderstandingEngine {
       if (unimplemented) {
         return {
           requirement: req,
-          mappedTo: ['Multiplayer (not implemented in current local template)'],
+          mappedTo: [unimplementedLabel || 'Not implemented in current local template'],
           covered: false,
         };
       }

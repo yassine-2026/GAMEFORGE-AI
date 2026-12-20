@@ -41,15 +41,27 @@ export function resolveUeVersionSettings(rawVersion?: string | null): ResolvedUe
   };
 }
 
+export interface BaseProjectGenerationOptions {
+  economyMode?: boolean;
+  vramGb?: number;
+}
+
 export class UnrealProjectGenerator {
   generateBaseProject(
     spec: GameSpecification,
     detectedUeVersion?: string | null,
+    options?: BaseProjectGenerationOptions,
   ): GeneratedProjectFile[] {
     const mod = spec.projectName;
     const ueVer = resolveUeVersionSettings(detectedUeVersion);
     const hasVehicles = spec.requiredSubsystems.includes('Vehicle');
     const hasWorldPartition = spec.performanceBudget.worldPartition;
+    const isLowVram =
+      typeof options?.vramGb === 'number' &&
+      Number.isFinite(options.vramGb) &&
+      options.vramGb > 0 &&
+      options.vramGb < 6;
+    const useNextGenRendering = !(Boolean(options?.economyMode) || isLowVram);
 
     const plugins: Array<{ Name: string; Enabled: boolean }> = [
       { Name: 'EnhancedInput', Enabled: true },
@@ -207,9 +219,10 @@ GlobalDefaultGameMode=/Script/${mod}.${mod}GameMode
 
 [/Script/Engine.RendererSettings]
 r.AllowStaticLighting=False
-r.DynamicGlobalIlluminationMethod=${spec.visualStyle === 'realistic' ? '1' : '0'}
-r.ReflectionMethod=${spec.visualStyle === 'realistic' ? '1' : '0'}
-r.Shadow.Virtual.Enable=${spec.visualStyle === 'realistic' ? 'True' : 'False'}
+r.DynamicGlobalIlluminationMethod=${useNextGenRendering ? '1' : '0'}
+r.ReflectionMethod=${useNextGenRendering ? '1' : '2'}
+r.Nanite=${useNextGenRendering ? '1' : '0'}
+r.Shadow.Virtual.Enable=${useNextGenRendering ? '1' : '0'}
 
 [/Script/WorldPartitionEditor.WorldPartitionEditorSettings]
 bEnableWorldPartition=${hasWorldPartition ? 'True' : 'False'}
@@ -251,11 +264,11 @@ ${
         e.features.some((f) => f.includes('Tree') || f.includes('Rock') || f.includes('Mountain')),
       );
 
-    // Real Unreal Engine 5 Editor Python Script using genuine unreal API classes
+    // Real Unreal Engine 5 Editor Python Script using UE 5.3+ Subsystem APIs
     const setupWorldPy = `"""
 GAMEFORGE AI - Unreal Engine 5 World Setup Script
 Executes inside UnrealEditor-Cmd.exe via PythonScriptPlugin.
-Uses official unreal.EditorLevelLibrary, EditorActorSubsystem, and unreal.EditorAssetLibrary APIs.
+Uses UE5 LevelEditorSubsystem, EditorActorSubsystem, UnrealEditorSubsystem, and EditorAssetLibrary APIs.
 """
 import math
 import unreal
@@ -265,6 +278,13 @@ LEVEL_PATH = "/Game/Maps/MainWorld"
 def ensure_directory(path: str):
     if not unreal.EditorAssetLibrary.does_directory_exist(path):
         unreal.EditorAssetLibrary.make_directory(path)
+
+def get_subsystems():
+    level_sub_cls = getattr(unreal, "LevelEditorSubsystem", None)
+    actor_sub_cls = getattr(unreal, "EditorActorSubsystem", None)
+    if level_sub_cls is None or actor_sub_cls is None:
+        raise RuntimeError("UE5 LevelEditorSubsystem or EditorActorSubsystem unavailable in this editor build.")
+    return unreal.get_editor_subsystem(level_sub_cls), unreal.get_editor_subsystem(actor_sub_cls)
 
 def try_spawn(actor_subsystem, actor_class, location, rotation, label: str):
     if actor_class is None:
@@ -278,15 +298,30 @@ def build_world():
     ensure_directory("/Game/Maps")
     ensure_directory("/Game/Meshes")
     ensure_directory("/Game/Materials")
+    ensure_directory("/Game/Textures")
 
-    level_subsystem = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    level_subsystem, actor_subsystem = get_subsystems()
     created = level_subsystem.new_level(LEVEL_PATH)
     if not created and unreal.EditorAssetLibrary.does_asset_exist(LEVEL_PATH):
         level_subsystem.load_level(LEVEL_PATH)
 
-    actor_subsystem = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    # Assign GlobalDefaultGameMode in WorldSettings for the generated level
+    try:
+        editor_world = None
+        unreal_ed_cls = getattr(unreal, "UnrealEditorSubsystem", None)
+        if unreal_ed_cls is not None:
+            unreal_ed_sub = unreal.get_editor_subsystem(unreal_ed_cls)
+            if unreal_ed_sub is not None and hasattr(unreal_ed_sub, "get_editor_world"):
+                editor_world = unreal_ed_sub.get_editor_world()
+        if editor_world is not None and hasattr(editor_world, "get_world_settings"):
+            world_settings = editor_world.get_world_settings()
+            game_mode_cls = unreal.load_class(None, "/Script/${mod}.${mod}GameMode")
+            if world_settings is not None and game_mode_cls is not None:
+                world_settings.set_editor_property("default_game_mode", game_mode_cls)
+    except Exception as exc:
+        unreal.log_warning(f"GAMEFORGE AI: WorldSettings default_game_mode assignment skipped ({exc}).")
 
-    # Spawn solid ground floor plane (top face aligned at z=0.0 for clean PlayerStart/vehicle grounding)
+    # Spawn solid ground floor plane (top face aligned at z=0.0 directly below PlayerStart)
     floor = try_spawn(
         actor_subsystem,
         unreal.StaticMeshActor,
@@ -294,14 +329,17 @@ def build_world():
         unreal.Rotator(0.0, 0.0, 0.0),
         "ForgeGroundPlane",
     )
-    if floor:
+    if floor and getattr(floor, "static_mesh_component", None):
         cube_mesh = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cube.Cube")
         if cube_mesh:
             floor.static_mesh_component.set_static_mesh(cube_mesh)
         floor.static_mesh_component.set_collision_profile_name("BlockAll")
+        collision_enum = getattr(unreal, "CollisionEnabled", None)
+        if collision_enum is not None and hasattr(floor.static_mesh_component, "set_collision_enabled"):
+            floor.static_mesh_component.set_collision_enabled(collision_enum.QUERY_AND_PHYSICS)
         floor.set_actor_scale3d(unreal.Vector(${spec.environments[0]?.scale === 'open_world' ? '400.0, 400.0, 1.0' : '140.0, 140.0, 1.0'}))
 
-    # Movable Directional Sun Light + SkyAtmosphere + SkyLight + VolumetricCloud + PostProcessVolume
+    # Physical sky/lighting: Movable Directional Sun + SkyAtmosphere + SkyLight + VolumetricCloud + Volumetric HeightFog + Filmic PostProcess
     sun = try_spawn(
         actor_subsystem,
         unreal.DirectionalLight,
@@ -309,16 +347,20 @@ def build_world():
         unreal.Rotator(-42.0, 32.0, 0.0),
         "ForgeDirectionalSun",
     )
-    if sun and sun.light_component:
+    if sun and getattr(sun, "light_component", None):
         try:
             sun.light_component.set_mobility(unreal.ComponentMobility.MOVABLE)
-            sun.light_component.set_intensity(8.0)
+            sun.light_component.set_intensity(10.0)
+            if hasattr(sun.light_component, "set_temperature"):
+                sun.light_component.set_temperature(6200.0)
+            if hasattr(sun.light_component, "set_atmosphere_sun_light"):
+                sun.light_component.set_atmosphere_sun_light(True)
         except Exception:
             pass
 
     try_spawn(
         actor_subsystem,
-        unreal.SkyAtmosphere,
+        getattr(unreal, "SkyAtmosphere", None),
         unreal.Vector(0.0, 0.0, 0.0),
         unreal.Rotator(0.0, 0.0, 0.0),
         "ForgeSkyAtmosphere",
@@ -326,15 +368,17 @@ def build_world():
 
     sky_light = try_spawn(
         actor_subsystem,
-        unreal.SkyLight,
+        unreal.SkyLight if hasattr(unreal, "SkyLight") else None,
         unreal.Vector(0.0, 0.0, 800.0),
         unreal.Rotator(0.0, 0.0, 0.0),
         "ForgeSkyLight",
     )
-    if sky_light and sky_light.light_component:
+    if sky_light and getattr(sky_light, "light_component", None):
         try:
             sky_light.light_component.set_mobility(unreal.ComponentMobility.MOVABLE)
             sky_light.light_component.set_editor_property("real_time_capture", True)
+            if hasattr(sky_light.light_component, "recapture_sky"):
+                sky_light.light_component.recapture_sky()
         except Exception:
             pass
 
@@ -353,7 +397,7 @@ def build_world():
 
     pp_volume = try_spawn(
         actor_subsystem,
-        unreal.PostProcessVolume,
+        unreal.PostProcessVolume if hasattr(unreal, "PostProcessVolume") else None,
         unreal.Vector(0.0, 0.0, 0.0),
         unreal.Rotator(0.0, 0.0, 0.0),
         "ForgePostProcessVolume",
@@ -367,11 +411,14 @@ def build_world():
                 settings.set_editor_property("override_auto_exposure_max_brightness", True)
                 settings.set_editor_property("auto_exposure_min_brightness", 0.25)
                 settings.set_editor_property("auto_exposure_max_brightness", 2.0)
+                if hasattr(settings, "override_film_slope"):
+                    settings.set_editor_property("override_film_slope", True)
+                    settings.set_editor_property("film_slope", 0.88)
                 pp_volume.set_editor_property("settings", settings)
         except Exception:
             pass
 
-    # Spawn PlayerStart at clear open elevation above ground
+    # Spawn PlayerStart at clear open elevation above ForgeGroundPlane
     try_spawn(
         actor_subsystem,
         unreal.PlayerStart,
@@ -500,19 +547,22 @@ ${
 `
     : ''
 }
-${
-  spec.environments.some((e) => e.features.includes('WeatherAtmosphereFog')) || spec.visualStyle === 'realistic'
-    ? `    # Atmospheric exponential height fog
-    fog = actor_subsystem.spawn_actor_from_class(
-        unreal.ExponentialHeightFog,
-        unreal.Vector(0.0, 0.0, 200.0),
-        unreal.Rotator(0.0, 0.0, 0.0),
-    )
-    if fog:
-        fog.set_actor_label("ForgeHeightFog")
-`
-    : ''
-}
+    # Volumetric Exponential Height Fog
+    fog_cls = getattr(unreal, "ExponentialHeightFog", None)
+    if fog_cls is not None:
+        fog = actor_subsystem.spawn_actor_from_class(
+            fog_cls,
+            unreal.Vector(0.0, 0.0, 200.0),
+            unreal.Rotator(0.0, 0.0, 0.0),
+        )
+        if fog:
+            fog.set_actor_label("ForgeHeightFog")
+            try:
+                fog_comp = getattr(fog, "component", None)
+                if fog_comp is not None:
+                    fog_comp.set_editor_property("volumetric_fog", True)
+            except Exception:
+                pass
 ${
   spec.requiredSubsystems.includes('RaceSystem')
     ? `    # Place procedural race track, start/finish gate, ordered checkpoints, and player vehicle on grid
@@ -718,8 +768,8 @@ Procedural Blender \`bpy\` scripts generate base geometric structures, vehicles,
         relativePath: `Content/Python/verify_level.py`,
         content: `"""
 GAMEFORGE AI - Unreal Engine 5 Level & Actor Verification Script
-Verifies MainWorld exists and contains required spawn, lighting, ground floor, sky, post-process, and navmesh actors.
-Writes Saved/Logs/level_verification.json with honest results and exits non-zero if critical actors are missing.
+Verifies MainWorld exists and contains required spawn, lighting, ground floor collision, sky, post-process, and navmesh actors.
+Writes Saved/Logs/level_verification.json with honest results and exits non-zero if critical actors or collisions fail.
 """
 import json
 import os
@@ -740,14 +790,24 @@ def verify_level():
         "hasSkyLight": False,
         "hasPostProcess": False,
         "hasGroundFloor": False,
+        "groundHasBlockingCollision": False,
+        "groundUnderPlayerStart": False,
         "hasNavMesh": not REQUIRES_NAVMESH,
         "actorCount": 0,
         "importedMeshCount": 0,
     }
+    player_start_loc = None
+    ground_actor = None
+
     if exists:
-        level_sub = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+        level_sub_cls = getattr(unreal, "LevelEditorSubsystem", None)
+        actor_sub_cls = getattr(unreal, "EditorActorSubsystem", None)
+        if level_sub_cls is None or actor_sub_cls is None:
+            unreal.log_error("GAMEFORGE AI: Required UE5 subsystems missing for level verification.")
+            sys.exit(1)
+        level_sub = unreal.get_editor_subsystem(level_sub_cls)
         level_sub.load_level(LEVEL_PATH)
-        actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        actor_sub = unreal.get_editor_subsystem(actor_sub_cls)
         actors = actor_sub.get_all_level_actors()
         result["actorCount"] = len(actors)
         for actor in actors:
@@ -755,6 +815,7 @@ def verify_level():
             label = actor.get_actor_label()
             if cls_name == "PlayerStart":
                 result["hasPlayerStart"] = True
+                player_start_loc = actor.get_actor_location()
             elif cls_name == "DirectionalLight":
                 result["hasDirectionalLight"] = True
             elif cls_name == "SkyAtmosphere":
@@ -767,6 +828,25 @@ def verify_level():
                 result["hasNavMesh"] = True
             elif label == "ForgeGroundPlane":
                 result["hasGroundFloor"] = True
+                ground_actor = actor
+
+    if ground_actor is not None:
+        sm_comp = getattr(ground_actor, "static_mesh_component", None)
+        if sm_comp is not None:
+            profile_name = str(sm_comp.get_collision_profile_name()) if hasattr(sm_comp, "get_collision_profile_name") else "BlockAll"
+            col_enabled = sm_comp.get_collision_enabled() if hasattr(sm_comp, "get_collision_enabled") else None
+            no_col_enum = getattr(getattr(unreal, "CollisionEnabled", None), "NO_COLLISION", None)
+            has_blocking = (profile_name.lower() != "nocollision") and (no_col_enum is None or col_enabled != no_col_enum)
+            result["groundHasBlockingCollision"] = bool(has_blocking)
+        if player_start_loc is not None:
+            g_loc = ground_actor.get_actor_location()
+            g_scale = ground_actor.get_actor_scale3d()
+            half_x = abs(float(g_scale.x)) * 50.0
+            half_y = abs(float(g_scale.y)) * 50.0
+            within_xy = abs(float(player_start_loc.x) - float(g_loc.x)) <= half_x and abs(float(player_start_loc.y) - float(g_loc.y)) <= half_y
+            below_ps = float(g_loc.z) <= float(player_start_loc.z)
+            result["groundUnderPlayerStart"] = bool(within_xy and below_ps)
+
     if unreal.EditorAssetLibrary.does_directory_exist("/Game/Meshes"):
         result["importedMeshCount"] = len(unreal.EditorAssetLibrary.list_assets("/Game/Meshes", recursive=True))
 
@@ -782,11 +862,14 @@ def verify_level():
         and result["hasPlayerStart"]
         and result["hasDirectionalLight"]
         and result["hasSkyLight"]
+        and result["hasPostProcess"]
         and result["hasGroundFloor"]
+        and result["groundHasBlockingCollision"]
+        and result["groundUnderPlayerStart"]
         and result["hasNavMesh"]
     )
     if not critical_ok:
-        unreal.log_error("GAMEFORGE AI: Level verification failed (missing required world/lighting/spawn/navmesh actors).")
+        unreal.log_error("GAMEFORGE AI: Level verification failed (missing required world/lighting/ground-collision/spawn/navmesh actors).")
         sys.exit(1)
 
 if __name__ == "__main__":

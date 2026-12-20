@@ -17,7 +17,11 @@ import { ApplicationCore } from './appCore';
 import { AssetPipeline, validateBlenderPythonScript } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
 import { BuildManager } from './buildManager';
-import { CodeGenerationEngine } from './codeGenerator';
+import {
+  CodeGenerationEngine,
+  inferRequiredUeModulesFromFiles,
+  syncBuildCsDependencies,
+} from './codeGenerator';
 import {
   ErrorRepairEngine,
   MAX_REPAIR_ATTEMPTS,
@@ -1247,6 +1251,126 @@ test('Generated Blender bpy and UE5 Python scripts pass Python ast.parse syntax 
   assert.ok(setupWorld.includes('NavMeshBoundsVolume'));
   assert.ok(setupWorld.includes('ComponentMobility.MOVABLE'));
   assert.ok(verifyLevel.includes('sys.exit(1)'));
+});
+
+test('DefaultEngine.ini configures Lumen, Nanite, and VSM by default and falls back cleanly on Economy/low-VRAM', () => {
+  const spec = new PromptUnderstandingEngine().extractDeterministicSpecification(
+    'Create a 3D tactical city game with cars and missions.',
+  );
+  const gen = new UnrealProjectGenerator();
+
+  const stdIni =
+    gen.generateBaseProject(spec, '5.4', { economyMode: false, vramGb: 12 })
+      .find((f) => f.relativePath === 'Config/DefaultEngine.ini')?.content ?? '';
+  assert.ok(stdIni.includes('r.DynamicGlobalIlluminationMethod=1'));
+  assert.ok(stdIni.includes('r.ReflectionMethod=1'));
+  assert.ok(stdIni.includes('r.Nanite=1'));
+  assert.ok(stdIni.includes('r.Shadow.Virtual.Enable=1'));
+  assert.ok(stdIni.includes(`GlobalDefaultGameMode=/Script/${spec.projectName}.${spec.projectName}GameMode`));
+
+  const econIni =
+    gen.generateBaseProject(spec, '5.4', { economyMode: true, vramGb: 12 })
+      .find((f) => f.relativePath === 'Config/DefaultEngine.ini')?.content ?? '';
+  assert.ok(econIni.includes('r.DynamicGlobalIlluminationMethod=0'));
+  assert.ok(econIni.includes('r.ReflectionMethod=2'));
+  assert.ok(econIni.includes('r.Nanite=0'));
+  assert.ok(econIni.includes('r.Shadow.Virtual.Enable=0'));
+
+  const lowVramIni =
+    gen.generateBaseProject(spec, '5.4', { economyMode: false, vramGb: 4 })
+      .find((f) => f.relativePath === 'Config/DefaultEngine.ini')?.content ?? '';
+  assert.ok(lowVramIni.includes('r.Nanite=0'));
+  assert.ok(lowVramIni.includes('r.DynamicGlobalIlluminationMethod=0'));
+});
+
+test('UE5 Python scripts remove deprecated EditorLevelLibrary, wire WorldSettings, and verify ground collision', () => {
+  const spec = new PromptUnderstandingEngine().extractDeterministicSpecification(
+    'Create a 3D urban action game with AI enemies and missions.',
+  );
+  const ueFiles = new UnrealProjectGenerator().generateBaseProject(spec, '5.5');
+  const assetFiles = new AssetPipeline().generateAssetScripts(spec).files;
+  const uePyFiles = [...ueFiles, ...assetFiles].filter((f) => f.category === 'ue_python');
+
+  assert.equal(uePyFiles.length, 3);
+  for (const py of uePyFiles) {
+    assert.ok(!py.content.includes('EditorLevelLibrary'), `Deprecated EditorLevelLibrary found in ${py.relativePath}`);
+  }
+
+  const setupWorld = uePyFiles.find((f) => f.relativePath === 'Content/Python/setup_world.py')?.content ?? '';
+  assert.ok(setupWorld.includes('LevelEditorSubsystem'));
+  assert.ok(setupWorld.includes('EditorActorSubsystem'));
+  assert.ok(setupWorld.includes('default_game_mode'));
+  assert.ok(setupWorld.includes('set_collision_profile_name("BlockAll")'));
+  assert.ok(setupWorld.includes('VolumetricCloud'));
+  assert.ok(setupWorld.includes('ExponentialHeightFog'));
+
+  const verifyLevel = uePyFiles.find((f) => f.relativePath === 'Content/Python/verify_level.py')?.content ?? '';
+  assert.ok(verifyLevel.includes('groundHasBlockingCollision'));
+  assert.ok(verifyLevel.includes('groundUnderPlayerStart'));
+  assert.ok(verifyLevel.includes('hasPostProcess'));
+
+  const importer = uePyFiles.find((f) => f.relativePath === 'Content/Python/import_blender_assets.py')?.content ?? '';
+  assert.ok(importer.includes('nanite_settings'));
+  assert.ok(importer.includes('import_mesh_lo_ds'));
+  assert.ok(importer.includes('/Game/Textures'));
+  assert.ok(importer.includes('/Game/Materials'));
+});
+
+test('inferRequiredUeModulesFromFiles and syncBuildCsDependencies auto-update Build.cs without duplicates', () => {
+  const spec = new PromptUnderstandingEngine().extractDeterministicSpecification(
+    'Create a 3D outdoor survival game.',
+  );
+  const base = new UnrealProjectGenerator().generateBaseProject(spec, '5.4');
+  const augmented = [
+    ...base,
+    {
+      relativePath: `Source/${spec.projectName}/Private/ForgeVfxHelper.cpp`,
+      category: 'cpp_source' as const,
+      system: 'Core' as const,
+      content: `#include "ForgeVfxHelper.h"\n#include "NiagaraFunctionLibrary.h"\n#include "Landscape.h"\n#include "InstancedFoliageActor.h"\nvoid TriggerVfx() {}\n`,
+    },
+  ];
+
+  const inferred = inferRequiredUeModulesFromFiles(augmented);
+  assert.ok(inferred.includes('Niagara'));
+  assert.ok(inferred.includes('Landscape'));
+  assert.ok(inferred.includes('Foliage'));
+
+  const synced = syncBuildCsDependencies(augmented);
+  const syncedAgain = syncBuildCsDependencies(synced);
+  const buildCs = syncedAgain.find((f) => f.relativePath.endsWith('.Build.cs'))?.content ?? '';
+  assert.ok(buildCs.includes('"Niagara"'));
+  assert.ok(buildCs.includes('"Landscape"'));
+  assert.ok(buildCs.includes('"Foliage"'));
+  assert.equal(buildCs.match(/"Niagara"/g)?.length ?? 0, 1);
+});
+
+test('Blender asset scripts generate grounded pivots, packed PBR ORM PNGs, LODs, and BuildManager validates Python ast.parse', async () => {
+  const spec = new PromptUnderstandingEngine().extractDeterministicSpecification(
+    'Create an open-world 3D racing game with pine trees and rocks.',
+  );
+  const assetFiles = new AssetPipeline().generateAssetScripts(spec).files;
+  const blenderScripts = assetFiles.filter((f) => f.category === 'blender_py');
+  assert.ok(blenderScripts.length >= 3);
+
+  for (const script of blenderScripts) {
+    assert.ok(script.content.includes('ground_pivot_to_z_zero'), `Missing z=0 pivot grounding in ${script.relativePath}`);
+    assert.ok(script.content.includes('export_pbr_orm_textures'), `Missing ORM PNG writer in ${script.relativePath}`);
+    assert.ok(script.content.includes('R=Occlusion,G=Roughness,B=Metallic'));
+    assert.ok(script.content.includes('UCX_'));
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-ast-'));
+  try {
+    const badPy = path.join(tmpDir, 'broken.py');
+    fs.writeFileSync(badPy, 'import bpy\ndef broken(:\n  pass\n', 'utf8');
+    const astRes = await new BuildManager().validatePythonAst(badPy);
+    assert.equal(astRes.checked, true);
+    assert.equal(astRes.valid, false);
+    assert.ok((astRes.error ?? '').includes('SyntaxError'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 

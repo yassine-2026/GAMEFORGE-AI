@@ -6,7 +6,7 @@ import {
 } from './aiModelManager';
 import { AssetPipeline } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
-import { CodeGenerationEngine } from './codeGenerator';
+import { CodeGenerationEngine, syncBuildCsDependencies } from './codeGenerator';
 import { ErrorRepairEngine, parseUbtCompilerErrors } from './errorRepairEngine';
 import { GamePlanningEngine } from './planningEngine';
 import { PromptUnderstandingEngine, type PromptClarificationAnswers } from './promptEngine';
@@ -907,6 +907,7 @@ export async function generateGameProjectFlow(params: {
   const baseFiles = new UnrealProjectGenerator().generateBaseProject(
     spec,
     toolchain.preferred_unreal?.version ?? null,
+    { economyMode: Boolean(params.economyMode), vramGb: hwProfile.vramGb },
   );
   updatePhase('PROJECT', 'completed', `${baseFiles.length} UE5 base files generated (UE ${toolchain.preferred_unreal?.version ?? '5.4'})`);
   if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
@@ -928,7 +929,7 @@ export async function generateGameProjectFlow(params: {
     signal,
   });
   if (assetResult.aiCall) aiCalls.push(assetResult.aiCall);
-  let allFiles = [...baseFiles, ...codeResult.files, ...assetResult.files];
+  let allFiles = syncBuildCsDependencies([...baseFiles, ...codeResult.files, ...assetResult.files]);
   updatePhase('GAMEPLAY', 'completed', `${codeResult.files.length} C++ files wired across ${spec.requiredSubsystems.length} subsystems`);
   if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
 
@@ -952,7 +953,7 @@ export async function generateGameProjectFlow(params: {
       ueVersion: toolchain.preferred_unreal?.version ?? null,
       signal,
     });
-    allFiles = repaired.files;
+    allFiles = syncBuildCsDependencies(repaired.files);
     qaReport = repaired.report;
     aiCalls.push(...repaired.aiCalls);
     repairResolved = qaReport.overallPassed;
@@ -1110,7 +1111,7 @@ export async function generateGameProjectFlow(params: {
             buildOutputExcerpt: currentOutput,
             signal,
           });
-          allFiles = repairedUbt.files;
+          allFiles = syncBuildCsDependencies(repairedUbt.files);
           qaReport = repairedUbt.report;
           aiCalls.push(...repairedUbt.aiCalls);
 
