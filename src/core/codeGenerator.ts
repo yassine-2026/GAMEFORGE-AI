@@ -1,5 +1,6 @@
-import { AIModelManager } from './aiModelManager';
+import { AIModelManager, matchOllamaModel } from './aiModelManager';
 import type {
+  AICallRecord,
   GameSpecification,
   GameSubsystemType,
   GeneratedProjectFile,
@@ -7,6 +8,23 @@ import type {
 
 function apiMacro(projectName: string): string {
   return `${projectName.toUpperCase()}_API`;
+}
+
+function validateGeneratedUeHeader(content: string, baseName: string): boolean {
+  const open = (content.match(/\{/g) ?? []).length;
+  const close = (content.match(/\}/g) ?? []).length;
+  if (open !== close || open === 0) return false;
+  if (!content.includes('#pragma once')) return false;
+  if (!content.includes(`#include "${baseName}.generated.h"`)) return false;
+  if (!content.includes('GENERATED_BODY()')) return false;
+  const includes = [...content.matchAll(/^#include\s+"([^"]+)"/gm)].map((m) => m[1]);
+  return includes[includes.length - 1] === `${baseName}.generated.h`;
+}
+
+function validateGeneratedUeCpp(content: string, headerName: string): boolean {
+  const open = (content.match(/\{/g) ?? []).length;
+  const close = (content.match(/\}/g) ?? []).length;
+  return open === close && open > 0 && content.includes(`#include "${headerName}"`);
 }
 
 export class CodeGenerationEngine {
@@ -20,8 +38,11 @@ export class CodeGenerationEngine {
   ): Promise<{
     files: GeneratedProjectFile[];
     usedLocalModel: string | null;
+    aiCalls: AICallRecord[];
+    aiGenerationStatus: 'AI_GENERATED' | 'AI_GENERATION_BLOCKED' | 'FAILED';
   }> {
     const files: GeneratedProjectFile[] = [];
+    const aiCalls: AICallRecord[] = [];
     const mod = spec.projectName;
     const api = apiMacro(mod);
     const subsystems = new Set(spec.requiredSubsystems);
@@ -440,6 +461,7 @@ ${
 
 class USpringArmComponent;
 class UCameraComponent;
+class UChaosWheeledVehicleMovementComponent;
 class AController;
 
 UCLASS()
@@ -449,6 +471,23 @@ class ${api} AForgeVehiclePawn : public AWheeledVehiclePawn
 
 public:
 \tAForgeVehiclePawn();
+
+\tvirtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Vehicle")
+\tvoid ApplyThrottle(float Value);
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Vehicle")
+\tvoid ApplyBrake(float Value);
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Vehicle")
+\tvoid ApplySteering(float Value);
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Vehicle")
+\tvoid SetHandbrakePressed(bool bPressed);
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Camera")
+\tvoid ToggleVehicleCamera();
 
 \tUFUNCTION(BlueprintCallable, Category = "GameForge|Vehicle")
 \tvoid EnterVehicle(AController* DriverController, APawn* PreviousPawn);
@@ -460,14 +499,24 @@ public:
 \tfloat GetSpeedKmh() const;
 
 protected:
+\tvirtual void BeginPlay() override;
+
 \tUPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GameForge|Camera")
 \tTObjectPtr<USpringArmComponent> VehicleSpringArm;
 
 \tUPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GameForge|Camera")
 \tTObjectPtr<UCameraComponent> VehicleCamera;
 
+\tUPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GameForge|Camera")
+\tTObjectPtr<UCameraComponent> HoodCamera;
+
 \tUPROPERTY()
 \tTObjectPtr<APawn> StoredDriverPawn;
+
+private:
+\tvoid OnHandbrakePressed();
+\tvoid OnHandbrakeReleased();
+\tbool bUsingHoodCamera = false;
 };
 `,
         },
@@ -477,19 +526,108 @@ protected:
           system: 'Vehicle',
           content: `#include "ForgeVehiclePawn.h"
 #include "Camera/CameraComponent.h"
+#include "ChaosWheeledVehicleMovementComponent.h"
+#include "Components/InputComponent.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "GameFramework/Controller.h"
 
 AForgeVehiclePawn::AForgeVehiclePawn()
 {
+\tPrimaryActorTick.bCanEverTick = true;
+
 \tVehicleSpringArm = CreateDefaultSubobject<USpringArmComponent>(TEXT("VehicleSpringArm"));
 \tVehicleSpringArm->SetupAttachment(RootComponent);
-\tVehicleSpringArm->TargetArmLength = 600.0f;
-\tVehicleSpringArm->SocketOffset = FVector(0.0f, 0.0f, 160.0f);
+\tVehicleSpringArm->TargetArmLength = 620.0f;
+\tVehicleSpringArm->SocketOffset = FVector(0.0f, 0.0f, 175.0f);
+\tVehicleSpringArm->bEnableCameraLag = true;
+\tVehicleSpringArm->CameraLagSpeed = 6.5f;
 \tVehicleSpringArm->bUsePawnControlRotation = true;
 
 \tVehicleCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("VehicleCamera"));
 \tVehicleCamera->SetupAttachment(VehicleSpringArm);
+\tVehicleCamera->bAutoActivate = true;
+
+\tHoodCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("HoodCamera"));
+\tHoodCamera->SetupAttachment(RootComponent);
+\tHoodCamera->SetRelativeLocation(FVector(120.0f, 0.0f, 115.0f));
+\tHoodCamera->bAutoActivate = false;
+}
+
+void AForgeVehiclePawn::BeginPlay()
+{
+\tSuper::BeginPlay();
+\tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
+\t{
+\t\tMovement->bReverseAsBrake = true;
+\t}
+}
+
+void AForgeVehiclePawn::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
+{
+\tSuper::SetupPlayerInputComponent(PlayerInputComponent);
+\tif (!PlayerInputComponent)
+\t{
+\t\treturn;
+\t}
+
+\tPlayerInputComponent->BindAxis("Throttle", this, &AForgeVehiclePawn::ApplyThrottle);
+\tPlayerInputComponent->BindAxis("Brake", this, &AForgeVehiclePawn::ApplyBrake);
+\tPlayerInputComponent->BindAxis("Steer", this, &AForgeVehiclePawn::ApplySteering);
+\tPlayerInputComponent->BindAction("Handbrake", IE_Pressed, this, &AForgeVehiclePawn::OnHandbrakePressed);
+\tPlayerInputComponent->BindAction("Handbrake", IE_Released, this, &AForgeVehiclePawn::OnHandbrakeReleased);
+\tPlayerInputComponent->BindAction("SwitchCamera", IE_Pressed, this, &AForgeVehiclePawn::ToggleVehicleCamera);
+}
+
+void AForgeVehiclePawn::ApplyThrottle(float Value)
+{
+\tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
+\t{
+\t\tMovement->SetThrottleInput(FMath::Clamp(Value, 0.0f, 1.0f));
+\t}
+}
+
+void AForgeVehiclePawn::ApplyBrake(float Value)
+{
+\tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
+\t{
+\t\tMovement->SetBrakeInput(FMath::Clamp(Value, 0.0f, 1.0f));
+\t}
+}
+
+void AForgeVehiclePawn::ApplySteering(float Value)
+{
+\tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
+\t{
+\t\tMovement->SetSteeringInput(FMath::Clamp(Value, -1.0f, 1.0f));
+\t}
+}
+
+void AForgeVehiclePawn::SetHandbrakePressed(bool bPressed)
+{
+\tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
+\t{
+\t\tMovement->SetHandbrakeInput(bPressed);
+\t}
+}
+
+void AForgeVehiclePawn::OnHandbrakePressed()
+{
+\tSetHandbrakePressed(true);
+}
+
+void AForgeVehiclePawn::OnHandbrakeReleased()
+{
+\tSetHandbrakePressed(false);
+}
+
+void AForgeVehiclePawn::ToggleVehicleCamera()
+{
+\tbUsingHoodCamera = !bUsingHoodCamera;
+\tif (VehicleCamera && HoodCamera)
+\t{
+\t\tVehicleCamera->SetActive(!bUsingHoodCamera);
+\t\tHoodCamera->SetActive(bUsingHoodCamera);
+\t}
 }
 
 void AForgeVehiclePawn::EnterVehicle(AController* DriverController, APawn* PreviousPawn)
@@ -524,6 +662,243 @@ void AForgeVehiclePawn::ExitVehicle()
 float AForgeVehiclePawn::GetSpeedKmh() const
 {
 \treturn GetVelocity().Size() * 0.036f;
+}
+`,
+        },
+      );
+    }
+
+    if (subsystems.has('RaceSystem')) {
+      files.push(
+        {
+          relativePath: `Source/${mod}/Public/ForgeRaceCheckpoint.h`,
+          category: 'cpp_header',
+          system: 'RaceSystem',
+          content: `#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "ForgeRaceCheckpoint.generated.h"
+
+class UBoxComponent;
+class AForgeRaceManager;
+
+UCLASS()
+class ${api} AForgeRaceCheckpoint : public AActor
+{
+\tGENERATED_BODY()
+
+public:
+\tAForgeRaceCheckpoint();
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Race")
+\tint32 CheckpointIndex = 0;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Race")
+\tbool bIsStartFinishGate = false;
+
+\tUPROPERTY(EditInstanceOnly, BlueprintReadWrite, Category = "GameForge|Race")
+\tTObjectPtr<AForgeRaceManager> LinkedRaceManager;
+
+protected:
+\tvirtual void BeginPlay() override;
+
+\tUPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GameForge|Race")
+\tTObjectPtr<UBoxComponent> TriggerBox;
+
+private:
+\tUFUNCTION()
+\tvoid HandleCheckpointOverlap(
+\t\tUPrimitiveComponent* OverlappedComp,
+\t\tAActor* OtherActor,
+\t\tUPrimitiveComponent* OtherComp,
+\t\tint32 OtherBodyIndex,
+\t\tbool bFromSweep,
+\t\tconst FHitResult& SweepResult);
+};
+`,
+        },
+        {
+          relativePath: `Source/${mod}/Private/ForgeRaceCheckpoint.cpp`,
+          category: 'cpp_source',
+          system: 'RaceSystem',
+          content: `#include "ForgeRaceCheckpoint.h"
+#include "ForgeRaceManager.h"
+#include "Components/BoxComponent.h"
+#include "GameFramework/Pawn.h"
+#include "Kismet/GameplayStatics.h"
+
+AForgeRaceCheckpoint::AForgeRaceCheckpoint()
+{
+\tPrimaryActorTick.bCanEverTick = false;
+
+\tTriggerBox = CreateDefaultSubobject<UBoxComponent>(TEXT("TriggerBox"));
+\tTriggerBox->SetBoxExtent(FVector(250.0f, 750.0f, 300.0f));
+\tTriggerBox->SetCollisionProfileName(TEXT("Trigger"));
+\tRootComponent = TriggerBox;
+}
+
+void AForgeRaceCheckpoint::BeginPlay()
+{
+\tSuper::BeginPlay();
+\tif (TriggerBox)
+\t{
+\t\tTriggerBox->OnComponentBeginOverlap.AddDynamic(this, &AForgeRaceCheckpoint::HandleCheckpointOverlap);
+\t}
+\tif (!LinkedRaceManager && GetWorld())
+\t{
+\t\tLinkedRaceManager = Cast<AForgeRaceManager>(UGameplayStatics::GetActorOfClass(GetWorld(), AForgeRaceManager::StaticClass()));
+\t}
+}
+
+void AForgeRaceCheckpoint::HandleCheckpointOverlap(
+\tUPrimitiveComponent* OverlappedComp,
+\tAActor* OtherActor,
+\tUPrimitiveComponent* OtherComp,
+\tint32 OtherBodyIndex,
+\tbool bFromSweep,
+\tconst FHitResult& SweepResult)
+{
+\tAPawn* OverlappingPawn = Cast<APawn>(OtherActor);
+\tif (!OverlappingPawn || !OverlappingPawn->IsPlayerControlled())
+\t{
+\t\treturn;
+\t}
+\tif (LinkedRaceManager)
+\t{
+\t\tLinkedRaceManager->NotifyCheckpointReached(CheckpointIndex, bIsStartFinishGate);
+\t}
+}
+`,
+        },
+        {
+          relativePath: `Source/${mod}/Public/ForgeRaceManager.h`,
+          category: 'cpp_header',
+          system: 'RaceSystem',
+          content: `#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "ForgeRaceManager.generated.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnRaceCheckpointSignature, int32, CheckpointIndex, int32, CurrentLap);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnRaceFinishedSignature, float, TotalTimeSeconds);
+
+UCLASS()
+class ${api} AForgeRaceManager : public AActor
+{
+\tGENERATED_BODY()
+
+public:
+\tAForgeRaceManager();
+\tvirtual void Tick(float DeltaTime) override;
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Race")
+\tvoid StartRace();
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Race")
+\tbool NotifyCheckpointReached(int32 CheckpointIndex, bool bIsStartFinishGate);
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Race")
+\tint32 GetCurrentLap() const { return CurrentLap; }
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Race")
+\tint32 GetNextCheckpointIndex() const { return ExpectedCheckpointIndex; }
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Race")
+\tbool IsRaceFinished() const { return bRaceFinished; }
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Race")
+\tint32 TotalCheckpoints = 6;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Race")
+\tint32 TotalLaps = 3;
+
+\tUPROPERTY(BlueprintAssignable, Category = "GameForge|Race")
+\tFOnRaceCheckpointSignature OnCheckpointReached;
+
+\tUPROPERTY(BlueprintAssignable, Category = "GameForge|Race")
+\tFOnRaceFinishedSignature OnRaceFinished;
+
+protected:
+\tvirtual void BeginPlay() override;
+
+private:
+\tbool bRaceStarted = false;
+\tbool bRaceFinished = false;
+\tint32 CurrentLap = 1;
+\tint32 ExpectedCheckpointIndex = 0;
+\tint32 CheckpointsPassedThisLap = 0;
+\tfloat ElapsedRaceTime = 0.0f;
+};
+`,
+        },
+        {
+          relativePath: `Source/${mod}/Private/ForgeRaceManager.cpp`,
+          category: 'cpp_source',
+          system: 'RaceSystem',
+          content: `#include "ForgeRaceManager.h"
+
+AForgeRaceManager::AForgeRaceManager()
+{
+\tPrimaryActorTick.bCanEverTick = true;
+}
+
+void AForgeRaceManager::BeginPlay()
+{
+\tSuper::BeginPlay();
+\tStartRace();
+}
+
+void AForgeRaceManager::StartRace()
+{
+\tbRaceStarted = true;
+\tbRaceFinished = false;
+\tCurrentLap = 1;
+\tExpectedCheckpointIndex = 0;
+\tCheckpointsPassedThisLap = 0;
+\tElapsedRaceTime = 0.0f;
+}
+
+void AForgeRaceManager::Tick(float DeltaTime)
+{
+\tSuper::Tick(DeltaTime);
+\tif (bRaceStarted && !bRaceFinished)
+\t{
+\t\tElapsedRaceTime += DeltaTime;
+\t}
+}
+
+bool AForgeRaceManager::NotifyCheckpointReached(int32 CheckpointIndex, bool bIsStartFinishGate)
+{
+\tif (!bRaceStarted || bRaceFinished)
+\t{
+\t\treturn false;
+\t}
+
+\tif (CheckpointIndex != ExpectedCheckpointIndex)
+\t{
+\t\treturn false;
+\t}
+
+\tCheckpointsPassedThisLap += 1;
+\tExpectedCheckpointIndex = (ExpectedCheckpointIndex + 1) % FMath::Max(1, TotalCheckpoints);
+\tOnCheckpointReached.Broadcast(CheckpointIndex, CurrentLap);
+
+\tif (bIsStartFinishGate && CheckpointsPassedThisLap >= TotalCheckpoints)
+\t{
+\t\tCheckpointsPassedThisLap = 0;
+\t\tif (CurrentLap >= TotalLaps)
+\t\t{
+\t\t\tbRaceFinished = true;
+\t\t\tOnRaceFinished.Broadcast(ElapsedRaceTime);
+\t\t}
+\t\telse
+\t\t{
+\t\t\tCurrentLap += 1;
+\t\t}
+\t}
+\treturn true;
 }
 `,
         },
@@ -1255,7 +1630,7 @@ public:
 #include "ForgeCharacter.h"
 #include "ForgePlayerController.h"
 #include "Kismet/GameplayStatics.h"
-${subsystems.has('Mission') ? '#include "ForgeMissionSubsystem.h"\n' : ''}${subsystems.has('PoliceSystem') ? '#include "ForgePoliceSubsystem.h"\n' : ''}
+${subsystems.has('Vehicle') ? '#include "ForgeVehiclePawn.h"\n' : ''}${subsystems.has('RaceSystem') ? '#include "ForgeRaceManager.h"\n' : ''}${subsystems.has('Mission') ? '#include "ForgeMissionSubsystem.h"\n' : ''}${subsystems.has('PoliceSystem') ? '#include "ForgePoliceSubsystem.h"\n' : ''}
 void A${mod}CoreFunctionalTest::StartTest()
 {
 \tSuper::StartTest();
@@ -1274,11 +1649,31 @@ void A${mod}CoreFunctionalTest::StartTest()
 \t\treturn;
 \t}
 
-\tif (!Cast<AForgeCharacter>(PC->GetPawn()))
+${
+  subsystems.has('RaceSystem') && subsystems.has('Vehicle')
+    ? `\tAForgeVehiclePawn* RaceVehicle = Cast<AForgeVehiclePawn>(PC->GetPawn());
+\tif (!RaceVehicle)
+\t{
+\t\tFinishTest(EFunctionalTestResult::Failed, TEXT("Racing Pawn is not AForgeVehiclePawn."));
+\t\treturn;
+\t}
+\tRaceVehicle->ApplyThrottle(1.0f);
+\tRaceVehicle->ApplySteering(0.25f);
+\tif (AForgeRaceManager* RaceMgr = Cast<AForgeRaceManager>(UGameplayStatics::GetActorOfClass(World, AForgeRaceManager::StaticClass())))
+\t{
+\t\tRaceMgr->StartRace();
+\t\tif (!RaceMgr->NotifyCheckpointReached(0, true) || RaceMgr->GetNextCheckpointIndex() != 1)
+\t\t{
+\t\t\tFinishTest(EFunctionalTestResult::Failed, TEXT("Race checkpoint progression failed."));
+\t\t\treturn;
+\t\t}
+\t}`
+    : `\tif (!Cast<AForgeCharacter>(PC->GetPawn()))
 \t{
 \t\tFinishTest(EFunctionalTestResult::Failed, TEXT("Controlled Pawn is not AForgeCharacter."));
 \t\treturn;
-\t}
+\t}`
+}
 
 ${
   subsystems.has('PoliceSystem')
@@ -1313,18 +1708,127 @@ ${
       },
     );
 
-    // Optional local Ollama review pass to enrich/verify code when Ollama is live
+    // Real Qwen2.5-Coder invocation for prompt-tailored UE5 C++ extension component (validated + retried)
     let usedLocalModel: string | null = null;
+    let aiGenerationStatus: 'AI_GENERATED' | 'AI_GENERATION_BLOCKED' | 'FAILED' = 'AI_GENERATION_BLOCKED';
+
     if (options?.modelManager && options?.coderModelTag) {
       const status = await options.modelManager.checkStatus();
-      const hasCoder = status.installedModels.some(
-        (m) => m === options.coderModelTag || m.startsWith(options.coderModelTag!.split(':')[0]),
+      const coderMatch = matchOllamaModel(
+        status.installedModels,
+        options.coderModelTag,
+        status.modelDetails,
       );
-      if (status.running && hasCoder) {
-        usedLocalModel = options.coderModelTag;
+
+      if (!status.running || !coderMatch.installed) {
+        const blockError = !status.running
+          ? `Ollama daemon offline (${status.error ?? 'unreachable'})`
+          : coderMatch.reason;
+        aiCalls.push({
+          id: `ai_coder_${Date.now()}`,
+          role: 'coder',
+          modelTag: options.coderModelTag,
+          task: 'Generate prompt-specific UE5 C++ gameplay extension class',
+          inputPreview: spec.originalPrompt.slice(0, 160),
+          outputPreview: '',
+          status: 'AI_GENERATION_BLOCKED',
+          durationMs: 0,
+          error: blockError,
+          generatedFilePaths: [],
+          timestamp: new Date().toISOString(),
+        });
+      } else {
+        const resolvedTag = coderMatch.matchedTag ?? options.coderModelTag;
+        let totalDuration = 0;
+        let lastErr = 'Validation failed';
+        let lastOut = '';
+        let succeeded = false;
+
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          const promptUser = [
+            `Project module: ${mod} (API macro: ${api}).`,
+            `Genre: ${spec.genre}. Subsystems: ${spec.requiredSubsystems.join(', ')}.`,
+            `Create a valid UE5 UActorComponent class named UForgePromptGameplayExtension declared in ForgePromptGameplayExtension.h and implemented in ForgePromptGameplayExtension.cpp`,
+            `tailored to: ${spec.originalPrompt.slice(0, 220)}.`,
+            'Return ONLY valid JSON with exact string keys "headerCode" and "cppCode".',
+            'Rules: headerCode must start with #pragma once, include "CoreMinimal.h", "Components/ActorComponent.h", and end includes with #include "ForgePromptGameplayExtension.generated.h", contain UCLASS(...) and GENERATED_BODY(). cppCode must start with #include "ForgePromptGameplayExtension.h".',
+            attempt === 2 ? `CRITICAL RETRY FIX: Previous output failed validation (${lastErr}).` : '',
+          ].join(' ');
+
+          const res = await options.modelManager.generateCompletion(
+            resolvedTag,
+            'You are a senior Unreal Engine 5 C++ engineer. Produce compilable UHT-compliant UE5 headers and cpp files as strict JSON.',
+            promptUser,
+            {
+              formatJson: true,
+              temperature: 0.15,
+              enforceSequentialSwap: options.enforceSequentialSwap ?? true,
+            },
+          );
+          totalDuration += res.durationMs;
+          lastOut = res.text;
+          if (!res.ok) {
+            lastErr = res.error ?? 'Ollama generation failed';
+            continue;
+          }
+          try {
+            const parsed = JSON.parse(res.text) as { headerCode?: string; cppCode?: string };
+            const hCode = (parsed.headerCode ?? '').trim();
+            const cppCode = (parsed.cppCode ?? '').trim();
+            if (!validateGeneratedUeHeader(hCode, 'ForgePromptGameplayExtension')) {
+              lastErr = 'Header failed UE5 UHT / brace / .generated.h validation';
+              continue;
+            }
+            if (!validateGeneratedUeCpp(cppCode, 'ForgePromptGameplayExtension.h')) {
+              lastErr = 'CPP source failed brace or include validation';
+              continue;
+            }
+            const hPath = `Source/${mod}/Public/ForgePromptGameplayExtension.h`;
+            const cPath = `Source/${mod}/Private/ForgePromptGameplayExtension.cpp`;
+            files.push(
+              { relativePath: hPath, category: 'cpp_header', system: 'Core', content: `${hCode}\n` },
+              { relativePath: cPath, category: 'cpp_source', system: 'Core', content: `${cppCode}\n` },
+            );
+            usedLocalModel = resolvedTag;
+            aiGenerationStatus = 'AI_GENERATED';
+            succeeded = true;
+            aiCalls.push({
+              id: `ai_coder_${Date.now()}`,
+              role: 'coder',
+              modelTag: resolvedTag,
+              task: 'Generate prompt-specific UE5 C++ gameplay extension class',
+              inputPreview: promptUser.slice(0, 160),
+              outputPreview: hCode.slice(0, 220),
+              status: 'SUCCESS',
+              durationMs: totalDuration,
+              generatedFilePaths: [hPath, cPath],
+              timestamp: new Date().toISOString(),
+            });
+            break;
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : 'Invalid JSON output';
+          }
+        }
+
+        if (!succeeded) {
+          aiGenerationStatus = 'FAILED';
+          aiCalls.push({
+            id: `ai_coder_${Date.now()}`,
+            role: 'coder',
+            modelTag: resolvedTag,
+            task: 'Generate prompt-specific UE5 C++ gameplay extension class',
+            inputPreview: spec.originalPrompt.slice(0, 160),
+            outputPreview: lastOut.slice(0, 220),
+            status: 'FAILED',
+            durationMs: totalDuration,
+            error: lastErr,
+            generatedFilePaths: [],
+            timestamp: new Date().toISOString(),
+          });
+        }
       }
     }
 
-    return { files, usedLocalModel };
+    return { files, usedLocalModel, aiCalls, aiGenerationStatus };
   }
 }

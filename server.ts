@@ -3,13 +3,32 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { ApplicationCore } from './src/core/appCore.ts';
+import { isTrustedOrigin } from './src/core/security.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
+const BIND_HOST = process.env.GAMEFORGE_BIND_HOST || '0.0.0.0';
 const core = new ApplicationCore();
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '4mb' }));
+
+  // Localhost-first Origin & security headers guard for /api/*
+  app.use('/api', (req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+    if (!isTrustedOrigin(origin, host)) {
+      res.status(403).json({
+        error: `Untrusted origin rejected by local studio security policy: ${origin}`,
+      });
+      return;
+    }
+    next();
+  });
 
   // 1. System & Hardware Snapshot
   app.get('/api/system/snapshot', async (req, res) => {
@@ -48,7 +67,7 @@ async function startServer() {
     }
   });
 
-  // 2.5 Get persisted installer state (auto-transition when all 20 checks pass)
+  // 2.5 Get persisted installer state
   app.get('/api/installer/state', (_req, res) => {
     try {
       const state = core.getSavedInstallState();
@@ -60,9 +79,18 @@ async function startServer() {
     }
   });
 
-  // 3. Run 20-stage real installer verification
+  // 3. Synchronous 20-stage installer verification
   app.post('/api/installer/run', async (req, res) => {
     try {
+      const snap = core.getInstallerTaskSnapshot();
+      if (snap.running) {
+        res.status(409).json({
+          error: 'An installer verification run is already in progress.',
+          runId: snap.runId,
+          conflict: true,
+        });
+        return;
+      }
       const body = (req.body ?? {}) as { economyMode?: boolean };
       const result = await core.runInstallerStages(Boolean(body.economyMode));
       res.json(result);
@@ -71,6 +99,71 @@ async function startServer() {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  });
+
+  // 3.1 Start background installer task with duplicate lock
+  app.post('/api/installer/start', (req, res) => {
+    const body = (req.body ?? {}) as { economyMode?: boolean };
+    const started = core.startInstallerTask(Boolean(body.economyMode));
+    if (started.conflict) {
+      res.status(409).json({
+        error: started.message ?? 'Installer run already active.',
+        runId: started.runId,
+        conflict: true,
+      });
+      return;
+    }
+    res.status(202).json(started);
+  });
+
+  // 3.2 Cancel active installer task
+  app.post('/api/installer/cancel', (_req, res) => {
+    res.json(core.cancelInstallerTask());
+  });
+
+  // 3.3 Current installer progress snapshot
+  app.get('/api/installer/progress', (_req, res) => {
+    res.json(core.getInstallerTaskSnapshot());
+  });
+
+  // 3.4 SSE stream for live installer progress
+  app.get('/api/installer/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (name: string, payload: unknown) => {
+      res.write(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const snap = core.getInstallerTaskSnapshot();
+    if (snap.latestEvent) {
+      sendEvent('progress', snap.latestEvent);
+      if (
+        snap.latestEvent.status === 'completed' ||
+        snap.latestEvent.status === 'failed' ||
+        snap.latestEvent.status === 'cancelled'
+      ) {
+        sendEvent('done', { event: snap.latestEvent, result: snap.result });
+        res.end();
+        return;
+      }
+    }
+
+    const unsubscribe = core.subscribeInstallerEvents((ev) => {
+      sendEvent('progress', ev);
+      if (ev.status === 'completed' || ev.status === 'failed' || ev.status === 'cancelled') {
+        const current = core.getInstallerTaskSnapshot();
+        sendEvent('done', { event: ev, result: current.result });
+        unsubscribe();
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      unsubscribe();
+    });
   });
 
   // 4. List all generated projects on disk
@@ -85,7 +178,7 @@ async function startServer() {
     }
   });
 
-  // 5. Generate & verify a real UE5 game project from user prompt
+  // 5. Generate & verify a real UE5 game project synchronously
   app.post('/api/projects/generate', async (req, res) => {
     try {
       const body = req.body as {
@@ -120,7 +213,91 @@ async function startServer() {
     }
   });
 
-  // 6. Get specific project metadata & file list
+  // 5.1 Start background project generation task with SSE + Cancel support
+  app.post('/api/projects/start', (req, res) => {
+    const body = req.body as {
+      prompt?: string;
+      economyMode?: boolean;
+      clarifications?: Record<string, string>;
+      customProjectName?: string;
+      skipIfConflicts?: boolean;
+    };
+
+    if (!body.prompt || typeof body.prompt !== 'string' || body.prompt.trim().length < 8) {
+      res.status(400).json({
+        error: 'Please enter a valid game description (minimum 8 characters).',
+      });
+      return;
+    }
+
+    const started = core.startProjectGenerationTask({
+      prompt: body.prompt,
+      economyMode: Boolean(body.economyMode),
+      clarifications: body.clarifications as Parameters<
+        typeof core.startProjectGenerationTask
+      >[0]['clarifications'],
+      customProjectName: body.customProjectName,
+      skipIfConflicts: Boolean(body.skipIfConflicts),
+    });
+
+    if (started.conflict) {
+      res.status(409).json({
+        error: started.message ?? 'Project generation already in progress.',
+        runId: started.runId,
+        conflict: true,
+      });
+      return;
+    }
+    res.status(202).json(started);
+  });
+
+  // 5.2 Cancel active project generation
+  app.post('/api/projects/cancel', (_req, res) => {
+    res.json(core.cancelProjectGenerationTask());
+  });
+
+  // 5.3 Current project generation task snapshot
+  app.get('/api/projects/progress', (_req, res) => {
+    res.json(core.getProjectTaskSnapshot());
+  });
+
+  // 5.4 SSE stream for live project generation progress
+  app.get('/api/projects/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (name: string, payload: unknown) => {
+      res.write(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const snap = core.getProjectTaskSnapshot();
+    if (snap.latestEvent) {
+      sendEvent('progress', snap.latestEvent);
+      if (snap.latestEvent.status !== 'running') {
+        sendEvent('done', { event: snap.latestEvent, result: snap.result });
+        res.end();
+        return;
+      }
+    }
+
+    const unsubscribe = core.subscribeProjectEvents((ev) => {
+      sendEvent('progress', ev);
+      if (ev.status !== 'running') {
+        const current = core.getProjectTaskSnapshot();
+        sendEvent('done', { event: ev, result: current.result });
+        unsubscribe();
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      unsubscribe();
+    });
+  });
+
+  // 6. Get specific project metadata, file list, and saved trace/acceptance artifacts
   app.get('/api/projects/:slug', (req, res) => {
     try {
       const found = core.projectManager.getProject(req.params.slug);
@@ -128,7 +305,19 @@ async function startServer() {
         res.status(404).json({ error: 'Project not found.' });
         return;
       }
-      res.json(found);
+      let trace: unknown = null;
+      let acceptanceReport: unknown = null;
+      try {
+        trace = JSON.parse(core.projectManager.readProjectFile(req.params.slug, 'pipeline_state.json'));
+      } catch {
+        trace = null;
+      }
+      try {
+        acceptanceReport = JSON.parse(core.projectManager.readProjectFile(req.params.slug, 'acceptance_report.json'));
+      } catch {
+        acceptanceReport = null;
+      }
+      res.json({ ...found, trace, acceptanceReport });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : String(err),
@@ -196,10 +385,16 @@ async function startServer() {
       });
 
       if (!report.overallPassed) {
-        const repaired = core.errorRepair.repairProject(
+        const snapshot = await core.getSystemSnapshot();
+        const repaired = await core.errorRepair.repairProjectWithAI(
           record.specification,
           loadedFiles,
           report,
+          {
+            modelManager: core.modelManager,
+            coderModelTag: snapshot.selectedModels.coder.ollamaTag,
+            enforceSequentialSwap: snapshot.selectedModels.enforceSequentialSwap,
+          },
         );
         report = repaired.report;
       }
@@ -297,8 +492,8 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`GAMEFORGE AI Studio running on http://localhost:${PORT}`);
+  app.listen(PORT, BIND_HOST, () => {
+    console.log(`GAMEFORGE AI Studio running on http://localhost:${PORT} (bind ${BIND_HOST})`);
   });
 }
 

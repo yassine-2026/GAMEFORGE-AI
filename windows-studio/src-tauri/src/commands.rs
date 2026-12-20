@@ -261,6 +261,47 @@ pub fn detect_toolchain(custom_ue_path: Option<String>) -> ToolchainSnapshot {
         }
     }
 
+    let mut windows_sdk_found = false;
+    let mut windows_sdk_version: Option<String> = None;
+    if cfg!(target_os = "windows") {
+        let sdk_dir = Path::new(r"C:\Program Files (x86)\Windows Kits\10\Include");
+        if let Ok(entries) = std::fs::read_dir(sdk_dir) {
+            let mut versions: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|v| v.starts_with("10.0."))
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                windows_sdk_found = true;
+                windows_sdk_version = Some(latest);
+            }
+        }
+    }
+
+    let mut ollama_binary_found = false;
+    let mut ollama_binary_version: Option<String> = None;
+    let mut ollama_candidates: Vec<PathBuf> = vec![PathBuf::from("ollama")];
+    if let Some(local_app) = dirs::data_local_dir() {
+        ollama_candidates.push(local_app.join("Programs").join("Ollama").join("ollama.exe"));
+    }
+    for bin in ollama_candidates {
+        if let Ok(out) = Command::new(&bin).arg("--version").output() {
+            if out.status.success() {
+                ollama_binary_found = true;
+                ollama_binary_version = Some(
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or("ollama")
+                        .trim()
+                        .to_string(),
+                );
+                break;
+            }
+        }
+    }
+
     let winget_available = Command::new("winget")
         .arg("--version")
         .output()
@@ -284,6 +325,10 @@ pub fn detect_toolchain(custom_ue_path: Option<String>) -> ToolchainSnapshot {
         blender_version,
         cpp_compiler_found,
         cpp_compiler_detail,
+        windows_sdk_found,
+        windows_sdk_version,
+        ollama_binary_found,
+        ollama_binary_version,
         winget_available,
         git_available,
     }

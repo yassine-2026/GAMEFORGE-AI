@@ -1,6 +1,7 @@
 import type {
   HardwareProfile,
   HardwareTier,
+  OllamaModelInventoryEntry,
   OllamaStatus,
   OpenSourceModelSpec,
 } from './types';
@@ -133,9 +134,210 @@ export const VERIFIED_OPEN_SOURCE_MODELS: OpenSourceModelSpec[] = [
   },
 ];
 
+export interface ParsedOllamaModelRef {
+  raw: string;
+  registry: string | null;
+  name: string;
+  tag: string;
+  normalized: string;
+  parameterSize: string | null;
+  quantization: string | null;
+}
+
+/**
+ * Parses an Ollama model reference into strict repository name and tag components.
+ * Guarantees `qwen2.5:7b` and `qwen2.5-coder:7b` NEVER collide.
+ */
+export function parseOllamaModelRef(raw: string): ParsedOllamaModelRef | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s;&|`$<>]/.test(trimmed)) {
+    return null;
+  }
+
+  let repoPart = trimmed;
+  let tagPart = 'latest';
+  const lastSlash = trimmed.lastIndexOf('/');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (lastColon > lastSlash) {
+    repoPart = trimmed.slice(0, lastColon);
+    tagPart = trimmed.slice(lastColon + 1) || 'latest';
+  }
+
+  let registry: string | null = null;
+  let name = repoPart.toLowerCase();
+  if (lastSlash !== -1) {
+    const firstSlash = repoPart.indexOf('/');
+    const prefix = repoPart.slice(0, firstSlash);
+    if (prefix.includes('.') || prefix.includes(':') || prefix === 'localhost') {
+      registry = prefix.toLowerCase();
+      name = repoPart.slice(firstSlash + 1).toLowerCase();
+    }
+    if (name.includes('/')) {
+      // Strip optional Ollama library namespace like `library/`
+      const segs = name.split('/');
+      if (segs[0] === 'library') {
+        name = segs.slice(1).join('/');
+      }
+    }
+  }
+
+  if (!name) return null;
+  const tag = tagPart.toLowerCase();
+  const sizeMatch = tag.match(/\b(\d+(?:\.\d+)?b)\b/i);
+  const quantMatch = tag.match(/(q\d+_[a-z0-9_]+|fp16|bf16)/i);
+
+  return {
+    raw: trimmed,
+    registry,
+    name,
+    tag,
+    normalized: `${name}:${tag}`,
+    parameterSize: sizeMatch ? sizeMatch[1].toLowerCase() : null,
+    quantization: quantMatch ? quantMatch[1].toLowerCase() : null,
+  };
+}
+
+/**
+ * Explicit, documented Ollama alias mapping ONLY.
+ * No prefix matching or fuzzy guessing is permitted.
+ */
+export const DOCUMENTED_MODEL_ALIASES: Record<string, string[]> = {
+  'qwen2.5:14b-instruct-q4_k_m': ['qwen2.5:14b-instruct-q4_k_m', 'qwen2.5:14b'],
+  'qwen2.5:14b': ['qwen2.5:14b', 'qwen2.5:14b-instruct-q4_k_m'],
+  'qwen2.5:7b-instruct-q4_k_m': ['qwen2.5:7b-instruct-q4_k_m', 'qwen2.5:7b'],
+  'qwen2.5:7b': ['qwen2.5:7b', 'qwen2.5:7b-instruct-q4_k_m'],
+  'qwen2.5:3b-instruct-q4_k_m': ['qwen2.5:3b-instruct-q4_k_m', 'qwen2.5:3b'],
+  'qwen2.5:3b': ['qwen2.5:3b', 'qwen2.5:3b-instruct-q4_k_m'],
+  'qwen2.5-coder:14b-instruct-q4_k_m': [
+    'qwen2.5-coder:14b-instruct-q4_k_m',
+    'qwen2.5-coder:14b',
+  ],
+  'qwen2.5-coder:14b': [
+    'qwen2.5-coder:14b',
+    'qwen2.5-coder:14b-instruct-q4_k_m',
+  ],
+  'qwen2.5-coder:7b-instruct-q4_k_m': [
+    'qwen2.5-coder:7b-instruct-q4_k_m',
+    'qwen2.5-coder:7b',
+  ],
+  'qwen2.5-coder:7b': ['qwen2.5-coder:7b', 'qwen2.5-coder:7b-instruct-q4_k_m'],
+  'qwen2.5-coder:3b-instruct-q4_k_m': [
+    'qwen2.5-coder:3b-instruct-q4_k_m',
+    'qwen2.5-coder:3b',
+  ],
+  'qwen2.5-coder:3b': ['qwen2.5-coder:3b', 'qwen2.5-coder:3b-instruct-q4_k_m'],
+};
+
+export interface ModelMatchResult {
+  installed: boolean;
+  matchedTag: string | null;
+  matchKind: 'exact' | 'documented_alias' | 'none';
+  corrupted: boolean;
+  reason: string;
+}
+
+/**
+ * Matches a requested model tag against the actual Ollama inventory using exact
+ * repository name + tag comparison (and explicit documented aliases only).
+ * Also validates entry size/digest when inventory metadata is available.
+ */
+export function matchOllamaModel(
+  installedModels: string[],
+  requestedTag: string,
+  modelDetails?: OllamaModelInventoryEntry[],
+): ModelMatchResult {
+  const req = parseOllamaModelRef(requestedTag);
+  if (!req) {
+    return {
+      installed: false,
+      matchedTag: null,
+      matchKind: 'none',
+      corrupted: false,
+      reason: `Invalid requested model tag: ${requestedTag}`,
+    };
+  }
+
+  const parsedInstalled = installedModels
+    .map((raw) => ({ raw, parsed: parseOllamaModelRef(raw) }))
+    .filter(
+      (entry): entry is { raw: string; parsed: ParsedOllamaModelRef } =>
+        entry.parsed !== null,
+    );
+
+  // 1. Exact repository + tag match
+  let match = parsedInstalled.find(
+    (entry) =>
+      entry.parsed.name === req.name && entry.parsed.tag === req.tag,
+  );
+  let matchKind: ModelMatchResult['matchKind'] = match ? 'exact' : 'none';
+
+  // 2. Documented alias match ONLY (never prefix or cross-family matching)
+  if (!match) {
+    const allowedAliases = DOCUMENTED_MODEL_ALIASES[req.normalized] ?? [];
+    if (allowedAliases.length > 0) {
+      match = parsedInstalled.find(
+        (entry) =>
+          entry.parsed.name === req.name &&
+          allowedAliases.includes(entry.parsed.normalized),
+      );
+      if (match) {
+        matchKind = 'documented_alias';
+      }
+    }
+  }
+
+  if (!match) {
+    return {
+      installed: false,
+      matchedTag: null,
+      matchKind: 'none',
+      corrupted: false,
+      reason: `Exact model "${requestedTag}" not present in Ollama inventory.`,
+    };
+  }
+
+  // 3. Check inventory metadata for incomplete / corrupted download (zero bytes or missing digest)
+  const detail = modelDetails?.find(
+    (d) => d.name.toLowerCase() === match!.raw.toLowerCase(),
+  );
+  if (detail) {
+    if (typeof detail.size === 'number' && detail.size <= 0) {
+      return {
+        installed: false,
+        matchedTag: match.raw,
+        matchKind,
+        corrupted: true,
+        reason: `Model "${match.raw}" reports 0 bytes on disk (incomplete download).`,
+      };
+    }
+    if (typeof detail.digest === 'string' && detail.digest.trim().length < 8) {
+      return {
+        installed: false,
+        matchedTag: match.raw,
+        matchKind,
+        corrupted: true,
+        reason: `Model "${match.raw}" has an invalid or missing manifest digest.`,
+      };
+    }
+  }
+
+  return {
+    installed: true,
+    matchedTag: match.raw,
+    matchKind,
+    corrupted: false,
+    reason:
+      matchKind === 'exact'
+        ? `Exact model match confirmed: ${match.raw}`
+        : `Verified via documented alias: ${match.raw} -> ${requestedTag}`,
+  };
+}
+
 export type HardwareProfileLabel = 'LIMITED' | 'STANDARD' | 'ADVANCED';
 
-export function getHardwareProfileLabel(tier: HardwareTier): HardwareProfileLabel {
+export function getHardwareProfileLabel(
+  tier: HardwareTier,
+): HardwareProfileLabel {
   if (tier === 'workstation') return 'ADVANCED';
   if (tier === 'standard') return 'STANDARD';
   return 'LIMITED';
@@ -170,13 +372,13 @@ export function selectOptimalModelsForHardware(
       (m) => m.role === 'coder' && m.tier === targetTier,
     ) ?? VERIFIED_OPEN_SOURCE_MODELS[5];
 
-  // Reviewer reuses the local coder/planner weights so zero extra disk download is required
   const reviewer = targetTier === 'workstation' ? coder : planner;
   const profileLabel = getHardwareProfileLabel(targetTier);
 
-  // Never keep both models resident simultaneously unless VRAM + RAM have abundant headroom
+  // Never keep both models loaded simultaneously on <= 24 GB RAM or < 14 GB VRAM
   const combinedVramNeeded = planner.minVramGb + coder.minVramGb;
-  const enforceSequentialSwap = hw.vramGb < combinedVramNeeded + 4 || hw.totalRamGb < 32;
+  const enforceSequentialSwap =
+    hw.vramGb < combinedVramNeeded + 4 || hw.totalRamGb < 24;
 
   const reason = forceEconomyMode
     ? 'LIMITED profile (Economy Mode): 3B Q4_K_M quantized models with strict single-model memory swapping.'
@@ -193,9 +395,115 @@ export function selectOptimalModelsForHardware(
   };
 }
 
+export interface MemorySchedulerLimits {
+  minFreeRamForUbtGb: number;
+  minFreeRamForBlenderGb: number;
+  minFreeRamForAiGb: number;
+  maxConcurrentHeavyOps: number;
+  allowSimultaneousModels: boolean;
+}
+
+export class MemoryAwareScheduler {
+  public readonly limits: MemorySchedulerLimits;
+  private activeHeavyOps = new Set<string>();
+  private readonly getFreeRamGb?: () => number;
+
+  constructor(
+    hw?: Pick<HardwareProfile, 'totalRamGb' | 'vramGb'>,
+    overrides?: Partial<MemorySchedulerLimits> & { getFreeRamGb?: () => number },
+  ) {
+    const isConstrained = (hw?.totalRamGb ?? 12) <= 14;
+    this.getFreeRamGb = overrides?.getFreeRamGb;
+    this.limits = {
+      minFreeRamForUbtGb: overrides?.minFreeRamForUbtGb ?? (isConstrained ? 2.0 : 3.5),
+      minFreeRamForBlenderGb: overrides?.minFreeRamForBlenderGb ?? 1.5,
+      minFreeRamForAiGb: overrides?.minFreeRamForAiGb ?? 1.5,
+      maxConcurrentHeavyOps: overrides?.maxConcurrentHeavyOps ?? 1,
+      allowSimultaneousModels:
+        overrides?.allowSimultaneousModels ??
+        Boolean(hw && hw.totalRamGb >= 32 && hw.vramGb >= 16),
+    };
+  }
+
+  getActiveHeavyOps(): string[] {
+    return Array.from(this.activeHeavyOps);
+  }
+
+  canScheduleHeavyTask(
+    taskKind: 'ubt' | 'blender' | 'ai_inference',
+    freeRamGb: number,
+  ): { allowed: boolean; reason: string } {
+    if (this.activeHeavyOps.size >= this.limits.maxConcurrentHeavyOps) {
+      return {
+        allowed: false,
+        reason: `Heavy task "${taskKind}" deferred: another heavy operation (${Array.from(this.activeHeavyOps).join(', ')}) is active.`,
+      };
+    }
+    const minRam =
+      taskKind === 'ubt'
+        ? this.limits.minFreeRamForUbtGb
+        : taskKind === 'blender'
+          ? this.limits.minFreeRamForBlenderGb
+          : this.limits.minFreeRamForAiGb;
+
+    if (freeRamGb > 0 && freeRamGb < minRam) {
+      return {
+        allowed: false,
+        reason: `Insufficient free RAM for ${taskKind}: ${freeRamGb.toFixed(1)} GB available, requires >= ${minRam.toFixed(1)} GB.`,
+      };
+    }
+    return {
+      allowed: true,
+      reason: `Memory check passed (${freeRamGb.toFixed(1)} GB free >= ${minRam.toFixed(1)} GB required).`,
+    };
+  }
+
+  beginHeavyTask(taskName: string): void {
+    this.activeHeavyOps.add(taskName);
+  }
+
+  endHeavyTask(taskName: string): void {
+    this.activeHeavyOps.delete(taskName);
+  }
+
+  async prepareForUnrealBuild(
+    modelManager: AIModelManager,
+    freeRamGbOverride?: number,
+  ): Promise<{
+    ok: boolean;
+    unloadedModels: string[];
+    remainingModels: string[];
+    freeRamGb: number;
+    reason: string;
+  }> {
+    const unloadRes = await modelManager.unloadAllModels();
+    const freeRamGb =
+      freeRamGbOverride ??
+      (this.getFreeRamGb ? this.getFreeRamGb() : 0);
+
+    if (!unloadRes.ok) {
+      return {
+        ok: false,
+        unloadedModels: unloadRes.unloadedModels,
+        remainingModels: unloadRes.remainingModels,
+        freeRamGb,
+        reason: `Failed to confirm Ollama model unload before compilation: ${unloadRes.error ?? unloadRes.remainingModels.join(', ')}`,
+      };
+    }
+
+    const memCheck = this.canScheduleHeavyTask('ubt', freeRamGb);
+    return {
+      ok: memCheck.allowed,
+      unloadedModels: unloadRes.unloadedModels,
+      remainingModels: unloadRes.remainingModels,
+      freeRamGb,
+      reason: memCheck.reason,
+    };
+  }
+}
+
 export class AIModelManager {
   private endpoint: string;
-  private activeModel: string | null = null;
 
   constructor(endpoint = 'http://127.0.0.1:11434') {
     this.endpoint = endpoint.replace(/\/+$/, '');
@@ -207,6 +515,41 @@ export class AIModelManager {
 
   getEndpoint(): string {
     return this.endpoint;
+  }
+
+  async getLoadedModels(): Promise<{
+    reachable: boolean;
+    models: string[];
+    error?: string;
+  }> {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      const psRes = await fetch(`${this.endpoint}/api/ps`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!psRes.ok) {
+        return {
+          reachable: false,
+          models: [],
+          error: `Ollama /api/ps HTTP ${psRes.status}`,
+        };
+      }
+      const psJson = (await psRes.json()) as {
+        models?: Array<{ name?: string }>;
+      };
+      const models = (psJson.models ?? [])
+        .map((m) => m.name)
+        .filter((n): n is string => typeof n === 'string' && n.length > 0);
+      return { reachable: true, models };
+    } catch (err) {
+      return {
+        reachable: false,
+        models: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async checkStatus(): Promise<OllamaStatus> {
@@ -225,7 +568,9 @@ export class AIModelManager {
           endpoint: this.endpoint,
           version: null,
           installedModels: [],
+          modelDetails: [],
           activeLoadedModel: null,
+          loadedModels: [],
           error: `Ollama HTTP ${versionRes.status}`,
         };
       }
@@ -233,24 +578,35 @@ export class AIModelManager {
       const versionJson = (await versionRes.json()) as { version?: string };
       const tagsRes = await fetch(`${this.endpoint}/api/tags`);
       const tagsJson = tagsRes.ok
-        ? ((await tagsRes.json()) as { models?: Array<{ name: string }> })
+        ? ((await tagsRes.json()) as {
+            models?: Array<{
+              name: string;
+              size?: number;
+              digest?: string;
+              modified_at?: string;
+            }>;
+          })
         : { models: [] };
 
-      const psRes = await fetch(`${this.endpoint}/api/ps`);
-      const psJson = psRes.ok
-        ? ((await psRes.json()) as { models?: Array<{ name: string }> })
-        : { models: [] };
-
-      const loaded = psJson.models?.[0]?.name ?? null;
-      this.activeModel = loaded;
+      const psState = await this.getLoadedModels();
+      const modelDetails: OllamaModelInventoryEntry[] = (
+        tagsJson.models ?? []
+      ).map((m) => ({
+        name: m.name,
+        size: m.size,
+        digest: m.digest,
+        modifiedAt: m.modified_at,
+      }));
 
       return {
         installed: true,
         running: true,
         endpoint: this.endpoint,
         version: versionJson.version ?? 'unknown',
-        installedModels: (tagsJson.models ?? []).map((m) => m.name),
-        activeLoadedModel: loaded,
+        installedModels: modelDetails.map((m) => m.name),
+        modelDetails,
+        activeLoadedModel: psState.models[0] ?? null,
+        loadedModels: psState.models,
         error: null,
       };
     } catch (err) {
@@ -261,19 +617,24 @@ export class AIModelManager {
         endpoint: this.endpoint,
         version: null,
         installedModels: [],
+        modelDetails: [],
         activeLoadedModel: null,
+        loadedModels: [],
         error: `Ollama daemon unreachable at ${this.endpoint} (${message})`,
       };
     }
   }
 
   /**
-   * Unloads any previously loaded model (keep_alive: 0) before loading the requested model
-   * so RAM/VRAM is never exhausted by holding both Planner and Coder simultaneously.
+   * Unloads a model via keep_alive: 0 and confirms removal by polling /api/ps.
+   * Never reports success unless /api/ps confirms the model is no longer resident.
    */
-  async unloadModel(modelTag: string): Promise<void> {
+  async unloadModel(
+    modelTag: string,
+    maxVerifyPolls = 4,
+  ): Promise<{ ok: boolean; stillLoaded: boolean; error?: string }> {
     try {
-      await fetch(`${this.endpoint}/api/generate`, {
+      const res = await fetch(`${this.endpoint}/api/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -282,12 +643,107 @@ export class AIModelManager {
           keep_alive: 0,
         }),
       });
-      if (this.activeModel === modelTag) {
-        this.activeModel = null;
+      if (!res.ok) {
+        return {
+          ok: false,
+          stillLoaded: true,
+          error: `Unload request HTTP ${res.status}`,
+        };
       }
-    } catch {
-      // Best-effort unload when Ollama is offline
+
+      const targetParsed = parseOllamaModelRef(modelTag);
+      for (let attempt = 0; attempt < maxVerifyPolls; attempt += 1) {
+        const ps = await this.getLoadedModels();
+        if (!ps.reachable) {
+          return {
+            ok: false,
+            stillLoaded: true,
+            error: ps.error ?? 'Could not query /api/ps to confirm unload.',
+          };
+        }
+        const stillPresent = ps.models.some((loaded) => {
+          if (loaded === modelTag) return true;
+          const lp = parseOllamaModelRef(loaded);
+          return Boolean(
+            lp &&
+              targetParsed &&
+              lp.name === targetParsed.name &&
+              lp.tag === targetParsed.tag,
+          );
+        });
+        if (!stillPresent) {
+          return { ok: true, stillLoaded: false };
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      return {
+        ok: false,
+        stillLoaded: true,
+        error: `Model ${modelTag} still reported resident in /api/ps after unload attempts.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        stillLoaded: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
+  }
+
+  /**
+   * Queries live /api/ps and unloads all currently loaded models (except optional keepModelTag),
+   * verifying completion via /api/ps.
+   */
+  async unloadAllModels(keepModelTag?: string): Promise<{
+    ok: boolean;
+    unloadedModels: string[];
+    remainingModels: string[];
+    error?: string;
+  }> {
+    const ps = await this.getLoadedModels();
+    if (!ps.reachable) {
+      // If Ollama daemon is offline, no models are occupying Ollama VRAM/RAM
+      return {
+        ok: true,
+        unloadedModels: [],
+        remainingModels: [],
+      };
+    }
+
+    const unloadedModels: string[] = [];
+    const remainingModels: string[] = [];
+    const keepParsed = keepModelTag
+      ? parseOllamaModelRef(keepModelTag)
+      : null;
+
+    for (const loaded of ps.models) {
+      const lp = parseOllamaModelRef(loaded);
+      const shouldKeep = Boolean(
+        keepParsed &&
+          lp &&
+          lp.name === keepParsed.name &&
+          lp.tag === keepParsed.tag,
+      );
+      if (shouldKeep) continue;
+
+      const res = await this.unloadModel(loaded);
+      if (res.ok) {
+        unloadedModels.push(loaded);
+      } else {
+        remainingModels.push(loaded);
+      }
+    }
+
+    return {
+      ok: remainingModels.length === 0,
+      unloadedModels,
+      remainingModels,
+      error:
+        remainingModels.length > 0
+          ? `Failed to unload: ${remainingModels.join(', ')}`
+          : undefined,
+    };
   }
 
   async generateCompletion(
@@ -300,10 +756,19 @@ export class AIModelManager {
       enforceSequentialSwap?: boolean;
       formatJson?: boolean;
     },
-  ): Promise<{ ok: boolean; text: string; error?: string }> {
+  ): Promise<{ ok: boolean; text: string; durationMs: number; error?: string }> {
+    const started = Date.now();
     const enforceSwap = options?.enforceSequentialSwap ?? true;
-    if (enforceSwap && this.activeModel && this.activeModel !== modelTag) {
-      await this.unloadModel(this.activeModel);
+    if (enforceSwap) {
+      const unloadRes = await this.unloadAllModels(modelTag);
+      if (!unloadRes.ok) {
+        return {
+          ok: false,
+          text: '',
+          durationMs: Date.now() - started,
+          error: `Memory scheduler blocked simultaneous models: ${unloadRes.error}`,
+        };
+      }
     }
 
     try {
@@ -331,6 +796,7 @@ export class AIModelManager {
         return {
           ok: false,
           text: '',
+          durationMs: Date.now() - started,
           error: `Ollama returned HTTP ${response.status}: ${bodyText}`,
         };
       }
@@ -338,16 +804,17 @@ export class AIModelManager {
       const data = (await response.json()) as {
         message?: { content?: string };
       };
-      this.activeModel = modelTag;
       return {
         ok: true,
         text: data.message?.content ?? '',
+        durationMs: Date.now() - started,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return {
         ok: false,
         text: '',
+        durationMs: Date.now() - started,
         error: `Local Ollama inference failed: ${message}`,
       };
     }

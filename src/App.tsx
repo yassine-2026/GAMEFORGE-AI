@@ -2,9 +2,10 @@ import { useEffect, useState } from 'react';
 import { CreateGameScreen } from './components/CreateGameScreen';
 import { InstallerScreen } from './components/InstallerScreen';
 import { getPersistedInstallState } from './core/runtimeClient';
-import type { InstallStateRecord } from './core/types';
+import type { InstallStateRecord, Language } from './core/types';
 
 export default function App() {
+  const [lang, setLang] = useState<Language>('ar');
   const [installState, setInstallState] = useState<InstallStateRecord | null>(
     null,
   );
@@ -19,14 +20,15 @@ export default function App() {
   });
 
   useEffect(() => {
-    document.documentElement.lang = 'ar';
-    document.documentElement.dir = 'rtl';
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+  }, [lang]);
 
+  useEffect(() => {
     getPersistedInstallState()
       .then((saved) => {
         if (saved) {
           setInstallState(saved);
-          // Auto-transition strictly when previous real verification confirmed all components ready
           if (saved.allCriticalReady) {
             setPhase('studio');
           }
@@ -40,6 +42,8 @@ export default function App() {
   if (phase === 'installer') {
     return (
       <InstallerScreen
+        lang={lang}
+        onChangeLang={setLang}
         initialState={installState}
         onAutoEnterStudio={(nextState) => {
           setInstallState(nextState);
@@ -49,5 +53,5 @@ export default function App() {
     );
   }
 
-  return <CreateGameScreen />;
+  return <CreateGameScreen lang={lang} onChangeLang={setLang} />;
 }

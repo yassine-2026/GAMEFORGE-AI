@@ -55,6 +55,10 @@ pub struct ToolchainSnapshot {
     pub blender_version: Option<String>,
     pub cpp_compiler_found: bool,
     pub cpp_compiler_detail: String,
+    pub windows_sdk_found: bool,
+    pub windows_sdk_version: Option<String>,
+    pub ollama_binary_found: bool,
+    pub ollama_binary_version: Option<String>,
     pub winget_available: bool,
     pub git_available: bool,
 }
@@ -105,6 +109,8 @@ pub struct ExportedAssetInfo {
 pub struct LocalizedText {
     pub ar: String,
     pub en: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fr: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +138,10 @@ pub struct InstallStateRecord {
     pub license_notice: Option<LocalizedText>,
     pub stages: Vec<InstallerStageResult>,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_report: Option<serde_json::Value>,
 }
 
 /// Rejects any relative path containing parent traversal (`..`), root prefixes, or null bytes.

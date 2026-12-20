@@ -1,4 +1,5 @@
-import type { GameSpecification, GeneratedProjectFile } from './types';
+import { AIModelManager, matchOllamaModel } from './aiModelManager';
+import type { AICallRecord, GameSpecification, GeneratedProjectFile } from './types';
 
 export class AssetPipeline {
   generateAssetScripts(spec: GameSpecification): {
@@ -9,6 +10,7 @@ export class AssetPipeline {
     const limitations: string[] = [];
 
     const hasVehicles = spec.requiredSubsystems.includes('Vehicle');
+    const isRacing = spec.requiredSubsystems.includes('RaceSystem');
     const isUrban = spec.environments.some((e) => e.biome.includes('Urban'));
 
     // 1. Real Blender bpy procedural urban/environment asset generator + UV + UCX collision + FBX export
@@ -246,6 +248,158 @@ if __name__ == "__main__":
       });
     }
 
+    if (isRacing) {
+      files.push({
+        relativePath: 'Assets/BlenderScripts/generate_race_track.py',
+        category: 'blender_py',
+        system: 'RaceSystem',
+        content: `"""
+GAMEFORGE AI - Blender Headless Asset Generator (Closed Circuit Race Track, Curbs, Barriers & Start/Finish Arch)
+Run with: blender --background --python generate_race_track.py -- --out <export_dir>
+Creates a drivable closed race circuit (SM_ForgeRaceTrack.fbx) with PBR asphalt/curb/steel materials,
+box UV mapping, and convex collision segments (UCX_SM_ForgeRaceTrack).
+"""
+import json
+import math
+import os
+import sys
+import bpy
+
+def clear_scene():
+    bpy.ops.object.select_all(action='SELECT')
+    bpy.ops.object.delete(use_global=False)
+
+def make_mat(name: str, color: tuple, metallic: float, roughness: float):
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = (*color, 1.0)
+        bsdf.inputs["Roughness"].default_value = roughness
+        if "Metallic" in bsdf.inputs:
+            bsdf.inputs["Metallic"].default_value = metallic
+    return mat
+
+def build_race_track(export_dir: str):
+    clear_scene()
+    asphalt = make_mat("M_TrackAsphalt", (0.08, 0.08, 0.09), 0.0, 0.72)
+    curb_red = make_mat("M_TrackCurbRed", (0.72, 0.07, 0.07), 0.0, 0.55)
+    barrier_steel = make_mat("M_TrackBarrier", (0.45, 0.48, 0.52), 0.85, 0.35)
+    gantry_banner = make_mat("M_StartFinishGantry", (0.10, 0.14, 0.22), 0.65, 0.28)
+
+    segments = 32
+    radius_x = 65.0
+    radius_y = 42.0
+    road_width = 12.0
+    parts = []
+    collisions = []
+
+    for idx in range(segments):
+        a0 = (idx / float(segments)) * math.tau
+        a1 = ((idx + 1) / float(segments)) * math.tau
+        am = 0.5 * (a0 + a1)
+        x0, y0 = math.cos(a0) * radius_x, math.sin(a0) * radius_y
+        x1, y1 = math.cos(a1) * radius_x, math.sin(a1) * radius_y
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        dx, dy = x1 - x0, y1 - y0
+        seg_len = math.hypot(dx, dy) + 0.6
+        yaw = math.atan2(dy, dx)
+
+        # Asphalt deck
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(cx, cy, 0.15), rotation=(0.0, 0.0, yaw))
+        road = bpy.context.active_object
+        road.scale = (seg_len, road_width, 0.3)
+        road.data.materials.append(asphalt)
+        parts.append(road)
+
+        # Inner and outer barrier rails
+        nx, ny = -math.sin(yaw), math.cos(yaw)
+        for side in (-1.0, 1.0):
+            bx = cx + nx * (road_width * 0.55) * side
+            by = cy + ny * (road_width * 0.55) * side
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(bx, by, 0.75), rotation=(0.0, 0.0, yaw))
+            barrier = bpy.context.active_object
+            barrier.scale = (seg_len, 0.45, 1.2)
+            barrier.data.materials.append(curb_red if idx % 2 == 0 else barrier_steel)
+            parts.append(barrier)
+
+        if idx % 4 == 0:
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(cx, cy, 0.15), rotation=(0.0, 0.0, yaw))
+            col = bpy.context.active_object
+            col.name = f"UCX_SM_ForgeRaceTrack_{idx}"
+            col.scale = (seg_len, road_width, 0.3)
+            bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+            collisions.append(col)
+
+    # Start / Finish overhead gantry arch at angle 0
+    gx, gy = radius_x, 0.0
+    for py_off in (-road_width * 0.55, road_width * 0.55):
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(gx, gy + py_off, 3.2))
+        pillar = bpy.context.active_object
+        pillar.scale = (0.8, 0.8, 6.4)
+        pillar.data.materials.append(barrier_steel)
+        parts.append(pillar)
+
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(gx, gy, 6.2))
+    banner = bpy.context.active_object
+    banner.scale = (1.4, road_width * 1.18, 1.1)
+    banner.data.materials.append(gantry_banner)
+    parts.append(banner)
+
+    bpy.ops.object.select_all(action='DESELECT')
+    for p in parts:
+        p.select_set(True)
+    bpy.context.view_layer.objects.active = parts[0]
+    bpy.ops.object.join()
+    track_mesh = bpy.context.active_object
+    track_mesh.name = "SM_ForgeRaceTrack"
+    bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.smart_project(angle_limit=1.15192)
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+    bpy.ops.object.select_all(action='DESELECT')
+    track_mesh.select_set(True)
+    for c in collisions:
+        c.select_set(True)
+    bpy.context.view_layer.objects.active = track_mesh
+
+    os.makedirs(export_dir, exist_ok=True)
+    fbx_path = os.path.join(export_dir, "SM_ForgeRaceTrack.fbx")
+    bpy.ops.export_scene.fbx(
+        filepath=fbx_path,
+        use_selection=True,
+        apply_scale_options='FBX_SCALE_UNITS',
+        axis_forward='-Z',
+        axis_up='Y',
+    )
+    size_bytes = os.path.getsize(fbx_path) if os.path.exists(fbx_path) else 0
+    with open(os.path.join(export_dir, "SM_ForgeRaceTrack.manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump({
+            "asset": "SM_ForgeRaceTrack",
+            "fbxPath": fbx_path,
+            "sizeBytes": size_bytes,
+            "vertices": len(track_mesh.data.vertices),
+            "faces": len(track_mesh.data.polygons),
+            "hasCollision": len(collisions) > 0,
+            "hasUV": len(track_mesh.data.uv_layers) > 0,
+            "checkpoints": 6,
+        }, fh, indent=2)
+    print(f"Exported Race Track FBX: {fbx_path} ({size_bytes} bytes)")
+
+if __name__ == "__main__":
+    out_dir = "./Exports"
+    if "--out" in sys.argv:
+        idx = sys.argv.index("--out")
+        if idx + 1 < len(sys.argv):
+            out_dir = sys.argv[idx + 1]
+    build_race_track(out_dir)
+`,
+      });
+    }
+
     const needsNature = spec.assets.some((a) => a.id === 'asset_nature_pack') ||
       spec.environments.some((e) =>
         e.features.some((f) => f.includes('Tree') || f.includes('Rock') || f.includes('Mountain')),
@@ -417,10 +571,110 @@ if __name__ == "__main__":
     }
     if (spec.characters.some((c) => c.role === 'player' || c.role === 'law_enforcement')) {
       limitations.push(
-        'Skeletal animations and photorealistic rigged character meshes require Blender manual rigging or licensed UE5 Mannequin/MetaHuman assets; procedural modular meshes and vehicles are generated via Blender.',
+        'Skeletal animations and photorealistic rigged character meshes require Blender manual rigging or licensed UE5 Mannequin/MetaHuman assets; procedural modular meshes, race tracks, and vehicles are generated via Blender.',
       );
     }
 
     return { files, limitations };
+  }
+
+  async generateAssetScriptsAsync(
+    spec: GameSpecification,
+    options?: {
+      modelManager?: AIModelManager;
+      coderModelTag?: string;
+      enforceSequentialSwap?: boolean;
+    },
+  ): Promise<{
+    files: GeneratedProjectFile[];
+    limitations: string[];
+    aiCall?: AICallRecord;
+  }> {
+    const base = this.generateAssetScripts(spec);
+    if (!options?.modelManager || !options?.coderModelTag) {
+      return base;
+    }
+
+    const status = await options.modelManager.checkStatus();
+    const match = matchOllamaModel(
+      status.installedModels,
+      options.coderModelTag,
+      status.modelDetails,
+    );
+    if (!status.running || !match.installed) {
+      return {
+        ...base,
+        aiCall: {
+          id: `ai_asset_${Date.now()}`,
+          role: 'coder',
+          modelTag: options.coderModelTag,
+          task: 'Generate custom Blender bpy prompt prop script',
+          inputPreview: spec.originalPrompt.slice(0, 140),
+          outputPreview: '',
+          status: 'AI_GENERATION_BLOCKED',
+          durationMs: 0,
+          error: !status.running ? (status.error ?? 'Ollama offline') : match.reason,
+          generatedFilePaths: [],
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    const resolvedTag = match.matchedTag ?? options.coderModelTag;
+    const res = await options.modelManager.generateCompletion(
+      resolvedTag,
+      'You are a Blender 4.x Python technical artist. Output pure valid Python (no markdown fences) importing bpy, os, sys that creates one environment prop named SM_PromptProp and exports SM_PromptProp.fbx into the --out argument directory. Never call os.system or subprocess.',
+      `Create a Blender 4.x procedural prop script tailored for: ${spec.genre} (${spec.originalPrompt.slice(0, 200)}).`,
+      { temperature: 0.2, enforceSequentialSwap: options.enforceSequentialSwap ?? true },
+    );
+
+    const cleaned = res.text.replace(/^```(?:python)?\s*/i, '').replace(/```\s*$/i, '').trim();
+    const isSafePy =
+      res.ok &&
+      cleaned.includes('import bpy') &&
+      cleaned.includes('export_scene.fbx') &&
+      !/\b(os\.system|subprocess|eval\(|exec\()\b/.test(cleaned);
+
+    if (isSafePy) {
+      const rel = 'Assets/BlenderScripts/generate_prompt_custom_prop.py';
+      base.files.push({
+        relativePath: rel,
+        category: 'blender_py',
+        system: 'Core',
+        content: `${cleaned}\n`,
+      });
+      return {
+        ...base,
+        aiCall: {
+          id: `ai_asset_${Date.now()}`,
+          role: 'coder',
+          modelTag: resolvedTag,
+          task: 'Generate custom Blender bpy prompt prop script',
+          inputPreview: spec.originalPrompt.slice(0, 140),
+          outputPreview: cleaned.slice(0, 240),
+          status: 'SUCCESS',
+          durationMs: res.durationMs,
+          generatedFilePaths: [rel],
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    return {
+      ...base,
+      aiCall: {
+        id: `ai_asset_${Date.now()}`,
+        role: 'coder',
+        modelTag: resolvedTag,
+        task: 'Generate custom Blender bpy prompt prop script',
+        inputPreview: spec.originalPrompt.slice(0, 140),
+        outputPreview: res.text.slice(0, 200),
+        status: 'FAILED',
+        durationMs: res.durationMs,
+        error: res.error ?? 'Generated Python did not pass safety/bpy validation.',
+        generatedFilePaths: [],
+        timestamp: new Date().toISOString(),
+      },
+    };
   }
 }

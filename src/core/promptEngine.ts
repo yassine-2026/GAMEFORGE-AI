@@ -1,5 +1,6 @@
-import { AIModelManager } from './aiModelManager';
+import { AIModelManager, matchOllamaModel } from './aiModelManager';
 import type {
+  AICallRecord,
   ClarificationQuestion,
   GameAssetRequirement,
   GameCharacterSpec,
@@ -117,6 +118,7 @@ export class PromptUnderstandingEngine {
     specification: GameSpecification;
     usedLocalModel: string | null;
     plannerNote: string;
+    aiCall?: AICallRecord;
   }> {
     const trimmed = prompt.trim();
     if (trimmed.length < 8) {
@@ -131,50 +133,120 @@ export class PromptUnderstandingEngine {
       options?.customProjectName,
     );
 
-    // Attempt enrichment via local Ollama Planner model if available & running
     if (options?.modelManager && options?.plannerModelTag) {
       const status = await options.modelManager.checkStatus();
-      const hasModel = status.installedModels.some(
-        (m) => m === options.plannerModelTag || m.startsWith(options.plannerModelTag!.split(':')[0]),
+      const plannerMatch = matchOllamaModel(
+        status.installedModels,
+        options.plannerModelTag,
+        status.modelDetails,
       );
 
-      if (status.running && hasModel) {
+      if (!status.running || !plannerMatch.installed) {
+        const blockReason = !status.running
+          ? `Ollama daemon unreachable (${status.error ?? 'offline'}).`
+          : plannerMatch.reason;
+        const blockedCall: AICallRecord = {
+          id: `ai_planner_${Date.now()}`,
+          role: 'planner',
+          modelTag: options.plannerModelTag,
+          task: 'Analyze prompt into GameSpecification JSON',
+          inputPreview: trimmed.slice(0, 160),
+          outputPreview: '',
+          status: 'AI_GENERATION_BLOCKED',
+          durationMs: 0,
+          error: blockReason,
+          generatedFilePaths: [],
+          timestamp: new Date().toISOString(),
+        };
+        return {
+          specification: baseSpec,
+          usedLocalModel: null,
+          plannerNote: `AI_GENERATION_BLOCKED (${options.plannerModelTag}): ${blockReason} Using deterministic multilingual specification extractor.`,
+          aiCall: blockedCall,
+        };
+      }
+
+      const resolvedTag = plannerMatch.matchedTag ?? options.plannerModelTag;
+      let totalDuration = 0;
+      let lastError = 'Invalid JSON';
+      let lastOutput = '';
+
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        const retryNote =
+          attempt === 2
+            ? '\nCRITICAL: Previous output was not valid JSON. Return ONLY a single valid JSON object matching GameSpecification.'
+            : '';
         const aiRes = await options.modelManager.generateCompletion(
-          options.plannerModelTag,
+          resolvedTag,
           PromptUnderstandingEngine.buildPlannerSystemPrompt(),
-          `Analyze this game prompt and preserve every requirement:\n\n${trimmed}`,
+          `Analyze this game prompt and preserve every requirement:${retryNote}\n\n${trimmed}`,
           {
             formatJson: true,
             temperature: 0.1,
             enforceSequentialSwap: options.enforceSequentialSwap ?? true,
           },
         );
+        totalDuration += aiRes.durationMs;
+        lastOutput = aiRes.text;
 
-        if (aiRes.ok && aiRes.text) {
-          try {
-            const parsed = JSON.parse(aiRes.text) as Partial<GameSpecification>;
-            const merged = this.mergeModelOutputSafely(baseSpec, parsed);
-            return {
-              specification: merged,
-              usedLocalModel: options.plannerModelTag,
-              plannerNote: `Analyzed locally via Ollama (${options.plannerModelTag}) with deterministic requirement preservation.`,
-            };
-          } catch {
-            return {
-              specification: baseSpec,
-              usedLocalModel: null,
-              plannerNote: `Ollama (${options.plannerModelTag}) returned non-JSON output; fell back to deterministic multilingual specification extractor.`,
-            };
+        if (!aiRes.ok) {
+          lastError = aiRes.error ?? 'Ollama inference error';
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(aiRes.text) as Partial<GameSpecification>;
+          if (!parsed || typeof parsed !== 'object') {
+            lastError = 'Model output JSON was not an object';
+            continue;
           }
+          const merged = this.mergeModelOutputSafely(baseSpec, parsed);
+          return {
+            specification: merged,
+            usedLocalModel: resolvedTag,
+            plannerNote: `Analyzed locally via Ollama (${resolvedTag}) on attempt ${attempt} with deterministic requirement preservation.`,
+            aiCall: {
+              id: `ai_planner_${Date.now()}`,
+              role: 'planner',
+              modelTag: resolvedTag,
+              task: 'Analyze prompt into GameSpecification JSON',
+              inputPreview: trimmed.slice(0, 160),
+              outputPreview: aiRes.text.slice(0, 240),
+              status: 'SUCCESS',
+              durationMs: totalDuration,
+              generatedFilePaths: ['game_specification.json'],
+              timestamp: new Date().toISOString(),
+            },
+          };
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : 'JSON parse failure';
         }
       }
+
+      return {
+        specification: baseSpec,
+        usedLocalModel: null,
+        plannerNote: `Ollama (${resolvedTag}) failed JSON validation after 2 attempts (${lastError}); deterministic specification preserved.`,
+        aiCall: {
+          id: `ai_planner_${Date.now()}`,
+          role: 'planner',
+          modelTag: resolvedTag,
+          task: 'Analyze prompt into GameSpecification JSON',
+          inputPreview: trimmed.slice(0, 160),
+          outputPreview: lastOutput.slice(0, 240),
+          status: 'FAILED',
+          durationMs: totalDuration,
+          error: lastError,
+          generatedFilePaths: [],
+          timestamp: new Date().toISOString(),
+        },
+      };
     }
 
     return {
       specification: baseSpec,
       usedLocalModel: null,
       plannerNote:
-        'Analyzed via deterministic multilingual specification extractor (local Ollama daemon not active in current environment).',
+        'Analyzed via deterministic multilingual specification extractor (no local Ollama endpoint passed).',
     };
   }
 
@@ -239,7 +311,17 @@ export class PromptUnderstandingEngine {
     const hasInventory = hasAny(prompt, [/حقيبة/i, /مخزون/i, /inventory/i, /inventaire/i, /items/i, /objets/i, /loot/i, /عناصر/i]);
     const hasSave = hasAny(prompt, [/حفظ/i, /save/i, /sauvegarde/i, /load/i, /charger/i, /تقدم/i]);
     const hasInteraction = hasAny(prompt, [/تفاعل/i, /interact/i, /تحكم/i, /contrôl/i, /ركوب/i, /فتح/i, /مهم/i]);
-    const isRacing = hasAny(prompt, [/سباق/i, /racing/i, /race/i, /course/i, /rally/i]);
+    const isRacing = hasAny(prompt, [
+      /سباق/i,
+      /racing/i,
+      /\brace\b/i,
+      /race\s*track/i,
+      /circuit/i,
+      /checkpoint/i,
+      /start\s+and\s+finish/i,
+      /course/i,
+      /rally/i,
+    ]);
     const isSurvival = hasAny(prompt, [/بقاء/i, /survival/i, /survie/i, /نجاة/i]);
     const isHorror = hasAny(prompt, [/رعب/i, /horror/i, /horreur/i, /مخيف/i, /زومبي/i, /zombie/i]);
     const isSimulation = hasAny(prompt, [/محاكاة/i, /simulat/i, /simulator/i]);
@@ -345,10 +427,11 @@ export class PromptUnderstandingEngine {
     if (hasMissions || isRPG || isAdventure) requiredSubsystems.push('Mission');
     if (hasInventory || isSurvival || isRPG) requiredSubsystems.push('Inventory');
     if (hasVehicles || isRacing) requiredSubsystems.push('Vehicle');
+    if (isRacing) requiredSubsystems.push('RaceSystem');
     if (hasAI || hasPolice || isHorror || isStrategy) requiredSubsystems.push('AI');
     if (hasPolice) requiredSubsystems.push('PoliceSystem');
     if (hasDayNight || hasWeather) requiredSubsystems.push('DayNightCycle');
-    if (hasSave || hasMissions || isOpenWorld || isRPG || isSurvival || isStrategy) requiredSubsystems.push('SaveSystem');
+    if (hasSave || hasMissions || isOpenWorld || isRPG || isSurvival || isStrategy || isRacing) requiredSubsystems.push('SaveSystem');
 
     const dedupedSubsystems = Array.from(new Set(requiredSubsystems));
 
@@ -380,6 +463,7 @@ export class PromptUnderstandingEngine {
 
     const envFeatures: string[] = [
       ...(hasCity || hasRoads ? ['RoadGrid', 'CityBlocks', 'StreetLights'] : ['PlayableTerrain']),
+      ...(isRacing ? ['RaceTrack', 'TrackBarriers', 'Checkpoints', 'StartFinishArch'] : []),
       ...(hasTraffic ? ['TrafficLanes', 'CivilianTrafficWaypoints'] : []),
       ...(hasMountains ? ['ProceduralMountains', 'TerrainHeightfield'] : []),
       ...(hasWater ? ['WaterPlane'] : []),
@@ -393,9 +477,17 @@ export class PromptUnderstandingEngine {
 
     const environments: GameEnvironmentSpec[] = [
       {
-        name: hasCity ? 'MetroCityWorld' : hasMountains ? 'AlpineTerrainWorld' : 'MainPlayableLevel',
+        name: isRacing ? 'VelocityCircuitTrack' : hasCity ? 'MetroCityWorld' : hasMountains ? 'AlpineTerrainWorld' : 'MainPlayableLevel',
         scale: isOpenWorld ? 'open_world' : 'medium',
-        biome: hasCity ? 'Urban Metropolis' : hasMountains ? 'Mountain & Forest' : isHorror ? 'Dark Atmospheric' : 'Playable 3D Arena',
+        biome: isRacing
+          ? 'Motorsport Race Circuit'
+          : hasCity
+            ? 'Urban Metropolis'
+            : hasMountains
+              ? 'Mountain & Forest'
+              : isHorror
+                ? 'Dark Atmospheric'
+                : 'Playable 3D Arena',
         timeOfDay: hasDayNight || hasWeather ? 'day_night_cycle' : 'static',
         features: Array.from(new Set(envFeatures)),
       },
@@ -454,6 +546,17 @@ export class PromptUnderstandingEngine {
         ueTargetPath: '/Game/Meshes/Vehicles/',
       });
     }
+    if (isRacing) {
+      assets.push({
+        id: 'asset_race_track',
+        name: 'SM_ForgeRaceTrack',
+        category: 'environment',
+        sourceTool: 'blender_bpy',
+        exportFormat: 'fbx',
+        blenderScriptPath: 'Assets/BlenderScripts/generate_race_track.py',
+        ueTargetPath: '/Game/Meshes/Environment/',
+      });
+    }
     if (hasVegetation || hasRocks || hasMountains || isOpenWorld || isSurvival) {
       assets.push({
         id: 'asset_nature_pack',
@@ -492,6 +595,7 @@ export class PromptUnderstandingEngine {
 
     const hudElements = ['PlayerHealthAndStamina', 'MinimapOrCompass'];
     if (hasVehicles || isRacing) hudElements.push('VehicleSpeedometer');
+    if (isRacing) hudElements.push('LapTimer', 'CheckpointProgress');
     if (hasPolice) hudElements.push('WantedLevelIndicator');
     if (hasMissions) hudElements.push('ActiveMissionTracker');
     if (hasDayNight) hudElements.push('WorldClockIndicator');
@@ -518,25 +622,29 @@ export class PromptUnderstandingEngine {
       requiredSubsystems: dedupedSubsystems,
       missions,
       controls: {
-        movement: 'WASD + Space (Jump) + LeftShift (Sprint)',
-        camera: 'Mouse Look (Enhanced Input Axis2D)',
+        movement: isRacing
+          ? 'W/Up (Throttle) + S/Down (Brake/Reverse) + A/D (Steer) + Space (Handbrake)'
+          : 'WASD + Space (Jump) + LeftShift (Sprint)',
+        camera: isRacing ? 'Chase & Hood Camera Toggle (C) + Mouse Orbit' : 'Mouse Look (Enhanced Input Axis2D)',
         actions: [
           ...(hasInteraction ? ['E: Interact'] : []),
-          ...(hasVehicles ? ['F: Enter/Exit Vehicle'] : []),
+          ...(hasVehicles && !isRacing ? ['F: Enter/Exit Vehicle'] : []),
+          ...(isRacing ? ['C: Switch Camera View', 'R: Reset To Last Checkpoint'] : []),
           ...(hasCombat || clarifications?.combatMode === 'enabled' ? ['LeftMouse: Primary Action'] : []),
           'Escape: Pause / Save Menu',
         ],
       },
       physics: {
         gravityScale: 1.0,
-        vehiclePhysics: hasVehicles,
+        vehiclePhysics: hasVehicles || isRacing,
         ragdollAndCollisions: true,
       },
       audio: {
         ambientSoundscape: true,
         sfxEvents: [
           'SFX_Footstep',
-          ...(hasVehicles ? ['SFX_EngineIdle', 'SFX_TireScreech'] : []),
+          ...(hasVehicles || isRacing ? ['SFX_EngineIdle', 'SFX_TireScreech'] : []),
+          ...(isRacing ? ['SFX_CheckpointChime', 'SFX_LapFinishFanfare'] : []),
           ...(hasPolice ? ['SFX_PoliceSiren'] : []),
           ...(hasMissions ? ['SFX_MissionComplete'] : []),
         ],
@@ -578,8 +686,17 @@ export class PromptUnderstandingEngine {
       if (/مرور|traffic|circulation/i.test(req) && envFeatures.has('TrafficLanes')) {
         mappedTo.push('TrafficLanes');
       }
-      if (/سيار|مركب|vehicle|car|voiture|قيادة|driv/i.test(req) && subs.has('Vehicle')) {
+      if (/سيار|مركب|vehicle|car|voiture|قيادة|driv|controllable\s+vehicle/i.test(req) && subs.has('Vehicle')) {
         mappedTo.push('Vehicle');
+      }
+      if (/سباق|racing|track|checkpoint|start|finish|lap|circuit/i.test(req) && subs.has('RaceSystem')) {
+        mappedTo.push('RaceSystem');
+      }
+      if (/camera|كاميرا/i.test(req) && subs.has('Camera')) {
+        mappedTo.push('Camera');
+      }
+      if (/environment|detailed|بيئة/i.test(req)) {
+        mappedTo.push(...spec.environments.map((e) => e.name));
       }
       if (/مشي|حركة|walk|movement|تحكم/i.test(req) && subs.has('Movement')) {
         mappedTo.push('Movement');

@@ -182,14 +182,16 @@ public:
 };
 `;
 
+    const isDedicatedRacing = spec.requiredSubsystems.includes('RaceSystem') && spec.requiredSubsystems.includes('Vehicle');
+
     const gameModeCpp = `#include "${mod}GameMode.h"
 #include "ForgePlayerController.h"
-#include "ForgeCharacter.h"
+#include "${isDedicatedRacing ? 'ForgeVehiclePawn.h' : 'ForgeCharacter.h'}"
 
 A${mod}GameMode::A${mod}GameMode()
 {
 \tPlayerControllerClass = AForgePlayerController::StaticClass();
-\tDefaultPawnClass = AForgeCharacter::StaticClass();
+\tDefaultPawnClass = ${isDedicatedRacing ? 'AForgeVehiclePawn::StaticClass()' : 'AForgeCharacter::StaticClass()'};
 }
 
 void A${mod}GameMode::BeginPlay()
@@ -223,7 +225,22 @@ CompanyName=GAMEFORGE AI Local Studio
     const defaultInputIni = `[/Script/Engine.InputSettings]
 DefaultPlayerInputClass=/Script/EnhancedInput.EnhancedPlayerInput
 DefaultInputComponentClass=/Script/EnhancedInput.EnhancedInputComponent
-`;
+${
+  hasVehicles
+    ? `+AxisMappings=(AxisName="Throttle",Scale=1.0,Key=W)
++AxisMappings=(AxisName="Throttle",Scale=1.0,Key=Up)
++AxisMappings=(AxisName="Brake",Scale=1.0,Key=S)
++AxisMappings=(AxisName="Brake",Scale=1.0,Key=Down)
++AxisMappings=(AxisName="Steer",Scale=1.0,Key=D)
++AxisMappings=(AxisName="Steer",Scale=-1.0,Key=A)
++AxisMappings=(AxisName="Steer",Scale=1.0,Key=Right)
++AxisMappings=(AxisName="Steer",Scale=-1.0,Key=Left)
++ActionMappings=(ActionName="Handbrake",bShift=False,bCtrl=False,bAlt=False,bCmd=False,Key=SpaceBar)
++ActionMappings=(ActionName="SwitchCamera",bShift=False,bCtrl=False,bAlt=False,bCmd=False,Key=C)
++ActionMappings=(ActionName="ResetVehicle",bShift=False,bCtrl=False,bAlt=False,bCmd=False,Key=R)
+`
+    : ''
+}`;
 
     // Real Unreal Engine 5 Editor Python Script using genuine unreal API classes
     const setupWorldPy = `"""
@@ -368,6 +385,67 @@ ${
     )
     if fog:
         fog.set_actor_label("ForgeHeightFog")
+`
+    : ''
+}
+${
+  spec.requiredSubsystems.includes('RaceSystem')
+    ? `    # Place procedural race track, start/finish gate, ordered checkpoints, and player vehicle on grid
+    import math
+    track_mesh = unreal.EditorAssetLibrary.load_asset("/Game/Meshes/SM_ForgeRaceTrack.SM_ForgeRaceTrack")
+    if track_mesh:
+        track_actor = actor_subsystem.spawn_actor_from_class(
+            unreal.StaticMeshActor,
+            unreal.Vector(0.0, 0.0, 20.0),
+            unreal.Rotator(0.0, 0.0, 0.0),
+        )
+        if track_actor:
+            track_actor.set_actor_label("ForgeRaceTrackMesh")
+            track_actor.static_mesh_component.set_static_mesh(track_mesh)
+    else:
+        unreal.log_warning("GAMEFORGE AI: SM_ForgeRaceTrack not found in /Game/Meshes; spawning modular track waypoints.")
+
+    checkpoint_class = unreal.load_class(None, "/Script/${mod}.ForgeRaceCheckpoint")
+    race_manager_class = unreal.load_class(None, "/Script/${mod}.ForgeRaceManager")
+    race_mgr = None
+    if race_manager_class:
+        race_mgr = actor_subsystem.spawn_actor_from_class(
+            race_manager_class,
+            unreal.Vector(0.0, 0.0, 120.0),
+            unreal.Rotator(0.0, 0.0, 0.0),
+        )
+        if race_mgr:
+            race_mgr.set_actor_label("ForgeRaceManager")
+
+    checkpoint_count = 6
+    track_radius_x = 6500.0
+    track_radius_y = 4200.0
+    for cp_idx in range(checkpoint_count):
+        angle = (cp_idx / float(checkpoint_count)) * math.tau
+        cx = math.cos(angle) * track_radius_x
+        cy = math.sin(angle) * track_radius_y
+        yaw_deg = math.degrees(angle) + 90.0
+        if checkpoint_class:
+            cp = actor_subsystem.spawn_actor_from_class(
+                checkpoint_class,
+                unreal.Vector(cx, cy, 120.0),
+                unreal.Rotator(0.0, yaw_deg, 0.0),
+            )
+            if cp:
+                cp.set_actor_label(f"ForgeCheckpoint_{cp_idx}")
+                cp.set_editor_property("CheckpointIndex", cp_idx)
+                cp.set_editor_property("bIsStartFinishGate", cp_idx == 0)
+
+    vehicle_class = unreal.load_class(None, "/Script/${mod}.ForgeVehiclePawn")
+    if vehicle_class:
+        car = actor_subsystem.spawn_actor_from_class(
+            vehicle_class,
+            unreal.Vector(track_radius_x, -600.0, 140.0),
+            unreal.Rotator(0.0, 90.0, 0.0),
+        )
+        if car:
+            car.set_actor_label("PlayerRaceVehicle")
+    unreal.log("GAMEFORGE_RACE_TRACK_READY")
 `
     : ''
 }

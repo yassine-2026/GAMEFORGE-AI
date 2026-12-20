@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -8,13 +9,28 @@ import { ProjectManager, resolveInsideBase } from './projectManager';
 
 const execFileAsync = promisify(execFile);
 
+export interface FileChecksumRecord {
+  file: string;
+  sha256: string;
+}
+
 export interface ExportResult {
   ok: boolean;
   mode: 'win64_packaged_exe' | 'ue5_project_zip' | 'failed';
   outputPath: string | null;
   zipBuffer?: Buffer;
   fileName?: string;
+  checksums?: FileChecksumRecord[];
   message: string;
+}
+
+export function computeBufferSha256(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function computeFileSha256(filePath: string): string {
+  const data = fs.readFileSync(filePath);
+  return computeBufferSha256(data);
 }
 
 export function validateSafeWindowsArg(value: string): string {
@@ -45,6 +61,27 @@ export function findPackagedWin64Exe(archiveDir: string, projectName: string): s
 }
 
 export class ExportManager {
+  generateProjectChecksums(
+    projectRoot: string,
+    relativePaths: string[],
+  ): FileChecksumRecord[] {
+    const out: FileChecksumRecord[] = [];
+    for (const rel of relativePaths) {
+      try {
+        const full = resolveInsideBase(projectRoot, rel);
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          out.push({
+            file: rel.replace(/\\/g, '/'),
+            sha256: computeFileSha256(full),
+          });
+        }
+      } catch {
+        // Ignore invalid paths outside root
+      }
+    }
+    return out;
+  }
+
   async packageWin64(
     slug: string,
     projectManager: ProjectManager,
@@ -108,12 +145,23 @@ export class ExportManager {
         };
       }
 
+      const exeChecksum: FileChecksumRecord = {
+        file: path.relative(project.record.rootPath, exeCandidate).replace(/\\/g, '/'),
+        sha256: computeFileSha256(exeCandidate),
+      };
+      fs.writeFileSync(
+        path.join(archiveDir, 'SHA256SUMS.txt'),
+        `${exeChecksum.sha256}  ${exeChecksum.file}\n`,
+        'utf8',
+      );
+
       projectManager.updateExportLocation(slug, archiveDir);
       return {
         ok: true,
         mode: 'win64_packaged_exe',
         outputPath: exeCandidate,
-        message: `Packaged and verified playable Windows build at ${exeCandidate}`,
+        checksums: [exeChecksum],
+        message: `Packaged and verified playable Windows build at ${exeCandidate} (SHA-256: ${exeChecksum.sha256.slice(0, 16)}...)`,
       };
     } catch (err) {
       return {
@@ -153,6 +201,14 @@ export class ExportManager {
     const savedZipPath = resolveInsideBase(exportsDir, fileName);
     fs.writeFileSync(savedZipPath, zipBuffer);
 
+    const zipSha = computeBufferSha256(zipBuffer);
+    const checksums: FileChecksumRecord[] = [{ file: fileName, sha256: zipSha }];
+    fs.writeFileSync(
+      resolveInsideBase(exportsDir, 'SHA256SUMS.txt'),
+      `${zipSha}  ${fileName}\n`,
+      'utf8',
+    );
+
     projectManager.updateExportLocation(slug, savedZipPath);
 
     return {
@@ -161,13 +217,15 @@ export class ExportManager {
       outputPath: savedZipPath,
       zipBuffer,
       fileName,
-      message: `Created complete UE5 source & scripts archive (${fileName}).`,
+      checksums,
+      message: `Created complete UE5 source & scripts archive (${fileName}, SHA-256: ${zipSha.slice(0, 16)}...).`,
     };
   }
 
   async createWindowsStudioBundle(repoRoot = process.cwd()): Promise<{
     zipBuffer: Buffer;
     fileName: string;
+    sha256: string;
   }> {
     const zip = new JSZip();
     const dirsToInclude = [
@@ -225,6 +283,7 @@ export class ExportManager {
     return {
       zipBuffer,
       fileName: 'GAMEFORGE-AI-Windows-Studio-Source.zip',
+      sha256: computeBufferSha256(zipBuffer),
     };
   }
 }

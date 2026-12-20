@@ -1,0 +1,39 @@
+name: Web, TypeScript, Core Tests & Python Validation CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-core-and-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies cleanly from lockfile
+        run: npm ci
+
+      - name: Run TypeScript typecheck
+        run: npm run lint
+
+      - name: Run Node unit and E2E pipeline tests
+        run: npm test
+
+      - name: Verify Vite production frontend bundle
+        run: npm run build
+
+      - name: Run Python AST, Tauri command parity, and workflow hygiene tests
+        run: python3 -m unittest discover -s python/tests -v

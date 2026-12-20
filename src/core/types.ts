@@ -45,14 +45,70 @@ export interface OpenSourceModelSpec {
   };
 }
 
+export interface OllamaModelInventoryEntry {
+  name: string;
+  size?: number;
+  digest?: string;
+  modifiedAt?: string;
+}
+
 export interface OllamaStatus {
   installed: boolean;
   running: boolean;
   endpoint: string;
   version: string | null;
   installedModels: string[];
+  modelDetails?: OllamaModelInventoryEntry[];
   activeLoadedModel: string | null;
+  loadedModels?: string[];
   error: string | null;
+}
+
+export type ReadinessStatus =
+  | 'PASS'
+  | 'FAIL'
+  | 'BLOCKED'
+  | 'NOT_INSTALLED'
+  | 'NOT_TESTED';
+
+export interface ReadinessCheckItem {
+  id: string;
+  label: string;
+  category?: 'system' | 'security' | 'ai' | 'engine' | 'assets' | 'toolchain';
+  mandatory: boolean;
+  status: ReadinessStatus;
+  detail: string;
+  remediation?: string;
+}
+
+export interface StructuredReadinessReport {
+  evaluatedAt: string;
+  overallStatus: ReadinessStatus;
+  allMandatoryReady: boolean;
+  signingStatus: 'SIGNED' | 'UNSIGNED';
+  checks: ReadinessCheckItem[];
+  summary: {
+    pass: number;
+    fail: number;
+    blocked: number;
+    notInstalled: number;
+    notTested: number;
+  };
+}
+
+export interface InstallerProgressEvent {
+  runId: string;
+  phaseId: number;
+  phaseKey: string;
+  operation: string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  speedBytesPerSec: number | null;
+  etaSeconds: number | null;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  error?: string;
+  timestamp: string;
 }
 
 export type InstallerStageStatus =
@@ -69,11 +125,16 @@ export interface InstallerStageResult {
   title: {
     ar: string;
     en: string;
+    fr?: string;
   };
   status: InstallerStageStatus;
   progressPercent: number;
   detail: string;
   sizeRequiredGb?: number;
+  downloadedBytes?: number;
+  totalBytes?: number | null;
+  speedBytesPerSec?: number | null;
+  etaSeconds?: number | null;
   errorReason?: string;
   canRetry: boolean;
   timestamp: string;
@@ -87,6 +148,20 @@ export interface InstallPathsConfig {
   ollamaEndpoint: string;
 }
 
+export interface AICallRecord {
+  id: string;
+  role: 'planner' | 'coder';
+  modelTag: string;
+  task: string;
+  inputPreview: string;
+  outputPreview: string;
+  status: 'SUCCESS' | 'FAILED' | 'AI_GENERATION_BLOCKED';
+  durationMs: number;
+  error?: string;
+  generatedFilePaths: string[];
+  timestamp: string;
+}
+
 export type GameSubsystemType =
   | 'PlayerController'
   | 'Character'
@@ -97,6 +172,7 @@ export type GameSubsystemType =
   | 'Mission'
   | 'Inventory'
   | 'Vehicle'
+  | 'RaceSystem'
   | 'AI'
   | 'PoliceSystem'
   | 'DayNightCycle'
@@ -307,9 +383,12 @@ export interface InstallStateRecord {
   lastCheckedAt: string;
   allCriticalReady: boolean;
   requiresLicenseApproval: boolean;
+  signingStatus?: 'SIGNED' | 'UNSIGNED';
+  readinessReport?: StructuredReadinessReport;
   licenseNotice?: {
     ar: string;
     en: string;
+    fr?: string;
   };
   stages: InstallerStageResult[];
   summary: string;
@@ -409,6 +488,11 @@ export interface AutonomousBuildTrace {
   phases?: ExecutionPhaseRecord[];
   requirementParity: RequirementParityItem[];
   readyForWin64Play: boolean;
+  qualityTier?: 'Prototype' | 'Playable prototype' | 'Production-oriented build' | 'High-fidelity build';
+  aiGenerationStatus?: 'SUCCESS' | 'PARTIAL' | 'AI_GENERATION_BLOCKED';
+  aiCalls?: AICallRecord[];
+  generatedFilePaths?: string[];
+  checksums?: Array<{ file: string; sha256: string; bytes: number }>;
   createdAssets?: AssetVerificationRecord[];
   executionLogs?: string[];
   acceptanceReport?: AcceptanceTestReport;
@@ -418,3 +502,18 @@ export interface AutonomousBuildTrace {
     en: string;
   };
 }
+
+export interface ProjectGenerationProgressEvent {
+  runId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | 'needs_clarification';
+  currentPhase: ExecutionPhaseKey | null;
+  percent: number;
+  detail: string;
+  steps: PipelineStepRecord[];
+  phases: ExecutionPhaseRecord[];
+  logs: string[];
+  aiCalls: AICallRecord[];
+  error?: string;
+  timestamp: string;
+}
+

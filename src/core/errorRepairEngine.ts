@@ -1,5 +1,7 @@
+import { AIModelManager, matchOllamaModel } from './aiModelManager';
 import { AutoQAEngine } from './autoQAEngine';
 import type {
+  AICallRecord,
   GameSpecification,
   GeneratedProjectFile,
   QAErrorItem,
@@ -232,5 +234,185 @@ export class ErrorRepairEngine {
     }
 
     return null;
+  }
+
+  /**
+   * Executes targeted repairs first deterministically and then via the local Qwen2.5-Coder
+   * model on remaining compiler/static defects, preventing repeated identical failing patches.
+   */
+  async repairProjectWithAI(
+    spec: GameSpecification,
+    initialFiles: GeneratedProjectFile[],
+    initialReport: QAReport,
+    options?: {
+      modelManager?: AIModelManager;
+      coderModelTag?: string;
+      enforceSequentialSwap?: boolean;
+    },
+  ): Promise<{
+    files: GeneratedProjectFile[];
+    backups: FileBackupEntry[];
+    report: QAReport;
+    attempts: RepairAttemptRecord[];
+    aiCalls: AICallRecord[];
+  }> {
+    const det = this.repairProject(
+      spec,
+      initialFiles,
+      initialReport,
+      'deterministic-repair-engine',
+    );
+    const workingFiles = det.files.map((f) => ({ ...f }));
+    const backups = [...det.backups];
+    const attempts = [...det.attempts];
+    const aiCalls: AICallRecord[] = [];
+    let currentReport = det.report;
+
+    if (currentReport.failedChecks.length === 0 || !options?.modelManager || !options?.coderModelTag) {
+      return { files: workingFiles, backups, report: currentReport, attempts, aiCalls };
+    }
+
+    const status = await options.modelManager.checkStatus();
+    const coderMatch = matchOllamaModel(
+      status.installedModels,
+      options.coderModelTag,
+      status.modelDetails,
+    );
+    if (!status.running || !coderMatch.installed) {
+      aiCalls.push({
+        id: `ai_repair_${Date.now()}`,
+        role: 'coder',
+        modelTag: options.coderModelTag,
+        task: 'Repair UE5 compiler/QA errors',
+        inputPreview: currentReport.failedChecks.map((e) => e.message).join(' | ').slice(0, 160),
+        outputPreview: '',
+        status: 'AI_GENERATION_BLOCKED',
+        durationMs: 0,
+        error: !status.running ? (status.error ?? 'Ollama offline') : coderMatch.reason,
+        generatedFilePaths: [],
+        timestamp: new Date().toISOString(),
+      });
+      return { files: workingFiles, backups, report: currentReport, attempts, aiCalls };
+    }
+
+    const resolvedTag = coderMatch.matchedTag ?? options.coderModelTag;
+    const seenSignatures = new Set<string>();
+
+    for (let round = attempts.length + 1; round <= MAX_REPAIR_ATTEMPTS && currentReport.failedChecks.length > 0; round += 1) {
+      const topError = this.prioritizeErrors(currentReport.failedChecks)[0];
+      const signature = `${topError.filePath}:${topError.message}`;
+      if (seenSignatures.has(signature)) {
+        break;
+      }
+      seenSignatures.add(signature);
+
+      const targetIdx = workingFiles.findIndex(
+        (f) => f.relativePath.endsWith(topError.filePath) || topError.filePath.endsWith(f.relativePath),
+      );
+      if (targetIdx === -1) break;
+
+      const targetFile = workingFiles[targetIdx];
+      const res = await options.modelManager.generateCompletion(
+        resolvedTag,
+        'You are an Unreal Engine 5 C++ compiler repair specialist. Output ONLY JSON {"patchedContent": "..."} fixing the exact compiler/UHT error while preserving all classes and functions.',
+        `File: ${targetFile.relativePath}\nError: ${topError.message}\n\nCurrent code:\n${targetFile.content}`,
+        {
+          formatJson: true,
+          temperature: 0.1,
+          enforceSequentialSwap: options.enforceSequentialSwap ?? true,
+        },
+      );
+
+      let patched = '';
+      try {
+        const parsed = JSON.parse(res.text) as { patchedContent?: string };
+        patched = (parsed.patchedContent ?? '').trim();
+      } catch {
+        patched = '';
+      }
+
+      if (!res.ok || !patched || patched === targetFile.content) {
+        aiCalls.push({
+          id: `ai_repair_${round}_${Date.now()}`,
+          role: 'coder',
+          modelTag: resolvedTag,
+          task: `AI repair for ${targetFile.relativePath}`,
+          inputPreview: topError.message.slice(0, 140),
+          outputPreview: res.text.slice(0, 200),
+          status: 'FAILED',
+          durationMs: res.durationMs,
+          error: res.error ?? 'Invalid repair JSON or no change produced',
+          generatedFilePaths: [],
+          timestamp: new Date().toISOString(),
+        });
+        break;
+      }
+
+      const originalClasses = (targetFile.content.match(/\bclass\s+[A-Z0-9_]+\s+[A-Z]/g) ?? []).length;
+      const patchedClasses = (patched.match(/\bclass\s+[A-Z0-9_]+\s+[A-Z]/g) ?? []).length;
+      if (patchedClasses < originalClasses) {
+        break;
+      }
+
+      const backupId = `bkp_ai_r${round}_${Date.now()}`;
+      const backupPath = `backups/${backupId}/${targetFile.relativePath}`;
+      backups.push({
+        backupId,
+        filePath: targetFile.relativePath,
+        timestamp: new Date().toISOString(),
+        content: targetFile.content,
+      });
+
+      workingFiles[targetIdx] = { ...targetFile, content: `${patched}\n` };
+      const nextReport = this.qaEngine.runVerification(spec, workingFiles, {
+        unrealEngineDetected: initialReport.unrealEngineDetected,
+        compileCheckExecuted: initialReport.compileCheckExecuted,
+        assetLimitations: initialReport.remainingLimitations,
+      });
+
+      const resolved = !nextReport.failedChecks.some((e) => e.id === topError.id);
+      const introducedNew = nextReport.failedChecks.length > currentReport.failedChecks.length;
+      if (introducedNew) {
+        workingFiles[targetIdx] = targetFile;
+      } else {
+        currentReport = nextReport;
+      }
+
+      aiCalls.push({
+        id: `ai_repair_${round}_${Date.now()}`,
+        role: 'coder',
+        modelTag: resolvedTag,
+        task: `AI repair for ${targetFile.relativePath}`,
+        inputPreview: topError.message.slice(0, 140),
+        outputPreview: patched.slice(0, 200),
+        status: introducedNew ? 'FAILED' : 'SUCCESS',
+        durationMs: res.durationMs,
+        error: introducedNew ? 'Rolled back AI patch because new errors were introduced' : undefined,
+        generatedFilePaths: introducedNew ? [] : [targetFile.relativePath],
+        timestamp: new Date().toISOString(),
+      });
+
+      attempts.push({
+        attemptNumber: round,
+        timestamp: new Date().toISOString(),
+        targetErrorId: topError.id,
+        filePath: targetFile.relativePath,
+        backupPath,
+        modelUsed: resolvedTag,
+        summary: introducedNew
+          ? 'AI repair rolled back after introducing new errors.'
+          : `Applied AI repair via ${resolvedTag} for ${topError.message}`,
+        resolved: resolved && !introducedNew,
+        introducedNewErrors: introducedNew,
+      });
+    }
+
+    return {
+      files: workingFiles,
+      backups,
+      report: { ...currentReport, repairedErrors: attempts },
+      attempts,
+      aiCalls,
+    };
   }
 }

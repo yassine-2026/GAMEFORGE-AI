@@ -3,9 +3,9 @@
 
 @layer base {
   :root {
-    --font-display: "Outfit", "IBM Plex Sans Arabic", sans-serif;
-    --font-body: "IBM Plex Sans Arabic", "Plus Jakarta Sans", sans-serif;
-    --font-mono: "JetBrains Mono", monospace;
+    --font-display: "Segoe UI", "Tahoma", "Noto Sans Arabic", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-body: "Segoe UI", "Tahoma", "Noto Sans Arabic", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, Monaco, monospace;
   }
 
   html {

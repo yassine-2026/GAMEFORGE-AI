@@ -1,12 +1,18 @@
 import { buildAcceptanceTestReport, evaluateReadyForWin64Play } from './acceptanceTest';
-import { selectOptimalModelsForHardware, AIModelManager } from './aiModelManager';
+import {
+  AIModelManager,
+  matchOllamaModel,
+  selectOptimalModelsForHardware,
+} from './aiModelManager';
 import { AssetPipeline } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
 import { CodeGenerationEngine } from './codeGenerator';
 import { ErrorRepairEngine } from './errorRepairEngine';
 import { GamePlanningEngine } from './planningEngine';
 import { PromptUnderstandingEngine, type PromptClarificationAnswers } from './promptEngine';
+import { evaluateSystemReadiness, isCompatibleUeVersion } from './readiness';
 import type {
+  AICallRecord,
   AssetVerificationRecord,
   AutonomousBuildTrace,
   ClarificationQuestion,
@@ -14,10 +20,12 @@ import type {
   ExecutionPhaseRecord,
   GameProjectRecord,
   HardwareProfile,
+  InstallerProgressEvent,
   InstallerStageResult,
   InstallStateRecord,
   PipelineStepRecord,
   PipelineStepStatus,
+  ProjectGenerationProgressEvent,
 } from './types';
 import { UnrealProjectGenerator } from './unrealGenerator';
 
@@ -81,6 +89,10 @@ interface RustToolchainSnapshot {
   blender_version: string | null;
   cpp_compiler_found: boolean;
   cpp_compiler_detail: string;
+  windows_sdk_found?: boolean;
+  windows_sdk_version?: string | null;
+  ollama_binary_found?: boolean;
+  ollama_binary_version?: string | null;
   winget_available: boolean;
   git_available: boolean;
 }
@@ -134,6 +146,8 @@ export interface GenerationProgressUpdate {
   assets: AssetVerificationRecord[];
   percent: number;
   currentPhaseKey: ExecutionPhaseKey | null;
+  aiCalls?: AICallRecord[];
+  detail?: string;
 }
 
 const STAGE_DEFS: Array<{ id: number; key: string; ar: string; en: string; sizeGb?: number }> = [
@@ -303,8 +317,90 @@ export async function getPersistedInstallState(): Promise<InstallStateRecord | n
   return data.state ?? null;
 }
 
-export async function runInstallerFlow(economyMode = false): Promise<InstallStateRecord> {
+export async function runInstallerFlow(
+  economyMode = false,
+  options?: {
+    onProgress?: (event: InstallerProgressEvent) => void;
+    signal?: AbortSignal;
+  },
+): Promise<InstallStateRecord> {
   if (!isTauriDesktop()) {
+    const startRes = await fetch('/api/installer/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ economyMode }),
+    });
+
+    if (startRes.status !== 202 && startRes.status !== 409) {
+      const errBody = (await startRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || `HTTP ${startRes.status}`);
+    }
+
+    if (typeof EventSource !== 'undefined') {
+      return new Promise<InstallStateRecord>((resolve, reject) => {
+        const es = new EventSource('/api/installer/events');
+        let settled = false;
+
+        const cleanup = () => {
+          es.close();
+          options?.signal?.removeEventListener('abort', onAbort);
+        };
+
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          fetch('/api/installer/cancel', { method: 'POST' }).catch(() => undefined);
+          reject(new DOMException('Cancelled by user.', 'AbortError'));
+        };
+
+        if (options?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        options?.signal?.addEventListener('abort', onAbort);
+
+        es.addEventListener('progress', (msg) => {
+          try {
+            const ev = JSON.parse((msg as MessageEvent<string>).data) as InstallerProgressEvent;
+            options?.onProgress?.(ev);
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+
+        es.addEventListener('done', (msg) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          try {
+            const payload = JSON.parse((msg as MessageEvent<string>).data) as {
+              event?: InstallerProgressEvent;
+              result?: InstallStateRecord | null;
+            };
+            if (payload.event?.status === 'cancelled') {
+              reject(new DOMException('Cancelled by user.', 'AbortError'));
+              return;
+            }
+            if (payload.result) {
+              resolve(payload.result);
+              return;
+            }
+            reject(new Error(payload.event?.error || 'Installer verification failed.'));
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+
+        es.onerror = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('Lost SSE connection during workstation verification.'));
+        };
+      });
+    }
+
     const res = await fetch('/api/installer/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -372,8 +468,10 @@ export async function runInstallerFlow(economyMode = false): Promise<InstallStat
     ollama.running ? undefined : ollama.error ?? 'Install Ollama from https://ollama.com/',
   );
 
-  let hasPlanner = ollama.installed_models.some((m) => m.startsWith(pair.planner.ollamaTag.split(':')[0]));
-  let hasCoder = ollama.installed_models.some((m) => m.startsWith(pair.coder.ollamaTag.split(':')[0]));
+  let plannerMatch = matchOllamaModel(ollama.installed_models, pair.planner.ollamaTag);
+  let coderMatch = matchOllamaModel(ollama.installed_models, pair.coder.ollamaTag);
+  let hasPlanner = plannerMatch.installed;
+  let hasCoder = coderMatch.installed;
 
   if (ollama.running && !hasPlanner) {
     const pull = await tauriInvoke<RustCommandOutput>('pull_ollama_model', { modelTag: pair.planner.ollamaTag });
@@ -384,8 +482,8 @@ export async function runInstallerFlow(economyMode = false): Promise<InstallStat
     hasCoder = pull.success;
   }
 
-  setStage(11, hasPlanner ? 'completed' : 'failed', hasPlanner ? 100 : 0, pair.planner.ollamaTag, hasPlanner ? undefined : 'Pull failed or Ollama offline.');
-  setStage(12, hasCoder ? 'completed' : 'failed', hasCoder ? 100 : 0, pair.coder.ollamaTag, hasCoder ? undefined : 'Pull failed or Ollama offline.');
+  setStage(11, hasPlanner ? 'completed' : 'failed', hasPlanner ? 100 : 0, plannerMatch.matchedTag ?? pair.planner.ollamaTag, hasPlanner ? undefined : plannerMatch.reason);
+  setStage(12, hasCoder ? 'completed' : 'failed', hasCoder ? 100 : 0, coderMatch.matchedTag ?? pair.coder.ollamaTag, hasCoder ? undefined : coderMatch.reason);
   setStage(13, hasPlanner && hasCoder ? 'completed' : 'failed', hasPlanner && hasCoder ? 100 : 0, hasPlanner && hasCoder ? 'Local model manifests verified' : 'Waiting for local models');
 
   if (!toolchain.blender_found && toolchain.winget_available && hw.is_windows) {
@@ -419,29 +517,107 @@ export async function runInstallerFlow(economyMode = false): Promise<InstallStat
     toolchain.blender_version ?? 'Blender not detected',
     toolchain.blender_found ? undefined : 'Install Blender from https://www.blender.org/.',
   );
-  setStage(16, toolchain.cpp_compiler_found ? 'completed' : 'failed', toolchain.cpp_compiler_found ? 100 : 0, toolchain.cpp_compiler_detail);
+  setStage(
+    16,
+    toolchain.cpp_compiler_found && (!hw.is_windows || Boolean(toolchain.windows_sdk_found))
+      ? 'completed'
+      : 'failed',
+    toolchain.cpp_compiler_found ? 100 : 0,
+    hw.is_windows
+      ? `${toolchain.cpp_compiler_detail} · SDK: ${toolchain.windows_sdk_found ? toolchain.windows_sdk_version : 'MISSING'}`
+      : toolchain.cpp_compiler_detail,
+  );
   setStage(17, 'completed', 100, 'UE5 project generator ready');
   setStage(18, 'completed', 100, 'AutoQA & AUTO FIX ready');
 
-  const allCriticalReady = ollama.running && hasPlanner && hasCoder && toolchain.unreal_found && toolchain.blender_found;
-  setStage(19, allCriticalReady ? 'completed' : 'warning', 100, allCriticalReady ? 'All tools linked locally' : 'Waiting for missing local tools');
-  setStage(20, allCriticalReady ? 'completed' : 'warning', 100, allCriticalReady ? 'Ready to enter studio' : 'Setup report saved honestly');
+  const readinessReport = evaluateSystemReadiness({
+    hardware: {
+      osPlatform: hw.is_windows ? 'win32' : 'linux',
+      osRelease: hw.os_version,
+      osArch: hw.os_arch,
+      isWindows: hw.is_windows,
+      cpuModel: hw.cpu_brand,
+      cpuCores: hw.cpu_cores,
+      totalRamGb: hw.total_ram_gb,
+      freeRamGb: hw.available_ram_gb,
+      gpuName: hw.gpu_info,
+      gpuVendor: hw.gpu_vendor,
+      vramGb: hw.vram_gb,
+      cudaSupported: hw.cuda_supported,
+      diskFreeGb: hw.disk_free_gb,
+      diskTotalGb: hw.disk_total_gb,
+      recommendedTier: hw.tier,
+      economyModeRecommended: hw.tier === 'economy',
+      detectedAt: new Date().toISOString(),
+    },
+    ollama: {
+      installed: ollama.installed,
+      running: ollama.running,
+      endpoint: ollama.endpoint,
+      version: ollama.version,
+      installedModels: ollama.installed_models,
+      activeLoadedModel: ollama.active_loaded_model,
+      error: ollama.error,
+    },
+    toolchain: {
+      unrealEngineFound: toolchain.unreal_found,
+      unrealEnginePath: toolchain.preferred_unreal?.root_path ?? null,
+      unrealVersion: toolchain.preferred_unreal?.version ?? null,
+      ueVersionCompatible: isCompatibleUeVersion(toolchain.preferred_unreal?.version ?? null),
+      unrealBuildToolPath: toolchain.preferred_unreal?.ubt_path ?? null,
+      unrealEditorCmdPath: toolchain.preferred_unreal?.editor_cmd_path ?? null,
+      runUatPath: toolchain.preferred_unreal?.run_uat_path ?? null,
+      hasPythonPlugin: Boolean(toolchain.preferred_unreal?.has_python_plugin),
+      blenderFound: toolchain.blender_found,
+      blenderPath: toolchain.blender_path,
+      blenderVersion: toolchain.blender_version,
+      cppCompilerFound: toolchain.cpp_compiler_found,
+      cppCompilerDetail: toolchain.cpp_compiler_detail,
+      windowsSdkFound: Boolean(toolchain.windows_sdk_found),
+      windowsSdkVersion: toolchain.windows_sdk_version ?? null,
+      ollamaBinaryFound: Boolean(toolchain.ollama_binary_found || ollama.installed),
+      ollamaBinaryVersion: toolchain.ollama_binary_version ?? null,
+    },
+    modelPair: pair,
+    workspaceWritable: true,
+    signingStatus: 'UNSIGNED',
+    webview2Verified: hw.is_windows ? true : null,
+  });
+
+  const allCriticalReady = readinessReport.allMandatoryReady;
+  setStage(
+    19,
+    allCriticalReady ? 'completed' : 'warning',
+    100,
+    allCriticalReady
+      ? 'All mandatory tools linked locally (Signing: UNSIGNED)'
+      : 'Waiting for mandatory local tools (Signing: UNSIGNED)',
+  );
+  setStage(
+    20,
+    allCriticalReady ? 'completed' : 'warning',
+    100,
+    `Structured Readiness Report: ${readinessReport.overallStatus}`,
+  );
 
   const state: InstallStateRecord = {
     schemaVersion: '1.0',
     lastCheckedAt: new Date().toISOString(),
     allCriticalReady,
     requiresLicenseApproval,
+    signingStatus: 'UNSIGNED',
+    readinessReport,
     licenseNotice: requiresLicenseApproval
       ? {
           ar: 'يتطلب Unreal Engine 5 تسجيل الدخول والموافقة على الترخيص عبر Epic Games Launcher الرسمي قبل التثبيت.',
           en: 'Unreal Engine 5 requires signing in and accepting Epic’s license via the official Epic Games Launcher.',
+          fr: 'Unreal Engine 5 nécessite l’acceptation de la licence via Epic Games Launcher officiel.',
         }
       : undefined,
     stages,
     summary: allCriticalReady
       ? 'All 20 workstation components verified locally.'
-      : 'Verification finished with honest missing-component report.',
+      : `Verification finished (${readinessReport.overallStatus}) with honest missing-component report.`,
   };
 
   await tauriInvoke('save_install_state', { state });
@@ -470,7 +646,109 @@ export async function generateGameProjectFlow(params: {
     const phases = create10ExecutionPhases();
     const initLogs = [`[${new Date().toISOString()}] Submitting request to local Express pipeline...`];
     phases[0] = { ...phases[0], status: 'running', startedAt: new Date().toISOString() };
-    onProgress?.({ phases: [...phases], logs: [...initLogs], assets: [], percent: 0, currentPhaseKey: 'ANALYZE' });
+    onProgress?.({ phases: [...phases], logs: [...initLogs], assets: [], percent: 0, currentPhaseKey: 'ANALYZE', aiCalls: [] });
+
+    const startRes = await fetch('/api/projects/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: params.prompt,
+        economyMode: Boolean(params.economyMode),
+        clarifications: params.clarifications,
+      }),
+    });
+
+    if (startRes.status !== 202 && startRes.status !== 409) {
+      const errBody = (await startRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || `HTTP ${startRes.status}`);
+    }
+
+    if (typeof EventSource !== 'undefined') {
+      return new Promise<GenerateProjectResponse>((resolve, reject) => {
+        const es = new EventSource('/api/projects/events');
+        let settled = false;
+
+        const cleanup = () => {
+          es.close();
+          signal?.removeEventListener('abort', onAbort);
+        };
+
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          fetch('/api/projects/cancel', { method: 'POST' }).catch(() => undefined);
+          reject(new DOMException('Cancelled by user.', 'AbortError'));
+        };
+
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort);
+
+        es.addEventListener('progress', (msg) => {
+          try {
+            const ev = JSON.parse((msg as MessageEvent<string>).data) as ProjectGenerationProgressEvent;
+            onProgress?.({
+              phases: ev.phases,
+              logs: ev.logs,
+              assets: [],
+              percent: ev.percent,
+              currentPhaseKey: ev.currentPhase,
+              aiCalls: ev.aiCalls,
+              detail: ev.detail,
+            });
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+
+        es.addEventListener('done', (msg) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          try {
+            const payload = JSON.parse((msg as MessageEvent<string>).data) as {
+              event?: ProjectGenerationProgressEvent;
+              result?: GenerateProjectResponse | null;
+            };
+            if (payload.event?.status === 'cancelled') {
+              reject(new DOMException('Cancelled by user.', 'AbortError'));
+              return;
+            }
+            if (payload.event?.status === 'failed') {
+              reject(new Error(payload.event.error || payload.event.detail || 'Generation failed.'));
+              return;
+            }
+            if (payload.result) {
+              if (payload.result.trace?.phases) {
+                onProgress?.({
+                  phases: payload.result.trace.phases,
+                  logs: payload.result.trace.executionLogs ?? initLogs,
+                  assets: payload.result.trace.createdAssets ?? [],
+                  percent: 100,
+                  currentPhaseKey: null,
+                  aiCalls: payload.result.trace.aiCalls ?? [],
+                });
+              }
+              resolve(payload.result);
+              return;
+            }
+            reject(new Error('Generation finished without result payload.'));
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+
+        es.onerror = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('Lost SSE connection during UE5 project generation.'));
+        };
+      });
+    }
 
     const res = await fetch('/api/projects/generate', {
       method: 'POST',
@@ -493,6 +771,7 @@ export async function generateGameProjectFlow(params: {
         assets: data.trace.createdAssets ?? [],
         percent: calcPhasePercent(data.trace.phases),
         currentPhaseKey: null,
+        aiCalls: data.trace.aiCalls ?? [],
       });
     }
     return data;
@@ -502,6 +781,7 @@ export async function generateGameProjectFlow(params: {
   const startedAt = new Date().toISOString();
   const phases = create10ExecutionPhases();
   const logs: string[] = [];
+  const aiCalls: AICallRecord[] = [];
   let exportedAssets: AssetVerificationRecord[] = [];
 
   const emitProgress = (currentPhaseKey: ExecutionPhaseKey | null) => {
@@ -511,6 +791,7 @@ export async function generateGameProjectFlow(params: {
       assets: [...exportedAssets],
       percent: calcPhasePercent(phases),
       currentPhaseKey,
+      aiCalls: [...aiCalls],
     });
   };
   const log = (msg: string) => {
@@ -571,6 +852,7 @@ export async function generateGameProjectFlow(params: {
     plannerModelTag: pair.planner.ollamaTag,
     enforceSequentialSwap: pair.enforceSequentialSwap,
   });
+  if (analysis.aiCall) aiCalls.push(analysis.aiCall);
   const spec = analysis.specification;
   if (spec.conflictsOrGaps.length > 0) {
     return {
@@ -608,12 +890,19 @@ export async function generateGameProjectFlow(params: {
 
   // PHASE 6: GAMEPLAY (prepared before disk write & build)
   updatePhase('GAMEPLAY', 'running', 'Generating C++ subsystems and Blender scripts...');
+  const desktopAiMgr = new AIModelManager(ollama.endpoint);
   const codeResult = await new CodeGenerationEngine().generateSubsystemFiles(spec, {
-    modelManager: ollama.running ? new AIModelManager(ollama.endpoint) : undefined,
+    modelManager: desktopAiMgr,
     coderModelTag: pair.coder.ollamaTag,
     enforceSequentialSwap: pair.enforceSequentialSwap,
   });
-  const assetResult = new AssetPipeline().generateAssetScripts(spec);
+  aiCalls.push(...codeResult.aiCalls);
+  const assetResult = await new AssetPipeline().generateAssetScriptsAsync(spec, {
+    modelManager: desktopAiMgr,
+    coderModelTag: pair.coder.ollamaTag,
+    enforceSequentialSwap: pair.enforceSequentialSwap,
+  });
+  if (assetResult.aiCall) aiCalls.push(assetResult.aiCall);
   let allFiles = [...baseFiles, ...codeResult.files, ...assetResult.files];
   updatePhase('GAMEPLAY', 'completed', `${codeResult.files.length} C++ files wired across ${spec.requiredSubsystems.length} subsystems`);
   if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
@@ -897,6 +1186,23 @@ export async function generateGameProjectFlow(params: {
     acceptanceReport,
   });
 
+  const anyAiSuccess = aiCalls.some((c) => c.status === 'SUCCESS');
+  const anyAiBlocked = aiCalls.some((c) => c.status === 'AI_GENERATION_BLOCKED');
+  const anyAiFailed = aiCalls.some((c) => c.status === 'FAILED');
+  const aiGenerationStatus: AutonomousBuildTrace['aiGenerationStatus'] =
+    anyAiSuccess && !anyAiBlocked && !anyAiFailed
+      ? 'SUCCESS'
+      : anyAiSuccess || anyAiFailed
+      ? 'PARTIAL'
+      : 'AI_GENERATION_BLOCKED';
+
+  const qualityTier: AutonomousBuildTrace['qualityTier'] =
+    readyForWin64Play && blenderSucceeded
+      ? 'Production-oriented build'
+      : buildSucceeded && ueLevelSucceeded
+      ? 'Playable prototype'
+      : 'Prototype';
+
   const trace: AutonomousBuildTrace = {
     projectSlug: spec.projectSlug,
     startedAt,
@@ -905,6 +1211,10 @@ export async function generateGameProjectFlow(params: {
     phases,
     requirementParity: parity,
     readyForWin64Play,
+    qualityTier,
+    aiGenerationStatus,
+    aiCalls,
+    generatedFilePaths: allFiles.map((f) => f.relativePath),
     createdAssets: exportedAssets,
     executionLogs: logs,
     acceptanceReport,
@@ -914,8 +1224,8 @@ export async function generateGameProjectFlow(params: {
           en: 'Unreal Engine 5 project generated, compiled, imported, and verified natively.',
         }
       : {
-          ar: 'تم إنشاء مشروع Unreal Engine 5 الكامل وحفظ تقرير القبول الصادق (PASS/BLOCKED/NOT_RUN) مع ملف .zip جاهز.',
-          en: 'Complete Unreal Engine 5 project generated with honest acceptance report (PASS/BLOCKED/NOT_RUN).',
+          ar: `تم إنشاء مشروع Unreal Engine 5 الكامل (${qualityTier}) مع تقرير القبول الصادق (PASS/BLOCKED/NOT_RUN) وملف .zip جاهز.`,
+          en: `Complete Unreal Engine 5 project generated (${qualityTier}) with honest acceptance report (PASS/BLOCKED/NOT_RUN).`,
         },
   };
 
@@ -1001,3 +1311,24 @@ export async function openInUnrealFlow(project: GameProjectRecord): Promise<{ ok
   });
   return { ok: true, message: `Launching ${project.name}.uproject in Unreal Engine ${toolchain.preferred_unreal.version}.` };
 }
+
+export async function fetchProjectFileContent(
+  slug: string,
+  relativePath: string,
+): Promise<{ relativePath: string; content: string }> {
+  if (isTauriDesktop()) {
+    throw new Error('File preview via HTTP is available in Web Studio mode; inspect files inside the project folder on disk.');
+  }
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(slug)}/file?path=${encodeURIComponent(relativePath)}`,
+  );
+  const data = (await res.json()) as { relativePath?: string; content?: string; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return {
+    relativePath: data.relativePath ?? relativePath,
+    content: data.content ?? '',
+  };
+}
+

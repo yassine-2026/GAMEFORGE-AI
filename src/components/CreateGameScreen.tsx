@@ -1,14 +1,17 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Box,
   CheckCircle2,
   ClipboardCheck,
+  Cpu,
   Download,
+  FileCode2,
   Loader2,
   Package,
   Play,
   RotateCcw,
+  ShieldCheck,
   Square,
   Terminal,
   XCircle,
@@ -16,13 +19,17 @@ import {
 import {
   create10ExecutionPhases,
   exportWin64Flow,
+  fetchProjectFileContent,
   generateGameProjectFlow,
+  getSystemCompatibilitySummary,
   isTauriDesktop,
   openInUnrealFlow,
   type GenerationProgressUpdate,
+  type SystemCompatibilitySummary,
 } from '../core/runtimeClient';
 import type {
   AcceptanceTestStatus,
+  AICallRecord,
   AutonomousBuildTrace,
   ClarificationQuestion,
   GameProjectRecord,
@@ -30,7 +37,12 @@ import type {
 } from '../core/types';
 
 type QualityProfile = 'economy' | 'standard' | 'workstation';
-type ResultTab = 'phases' | 'report' | 'logs' | 'assets';
+type ResultTab = 'phases' | 'ai' | 'files' | 'report' | 'logs' | 'assets';
+
+interface CreateGameScreenProps {
+  lang?: Language;
+  onChangeLang?: (lang: Language) => void;
+}
 
 const UI_COPY: Record<
   Language,
@@ -48,12 +60,17 @@ const UI_COPY: Record<
     stopBtn: string;
     stoppedNote: string;
     tabPhases: string;
+    tabAi: string;
+    tabFiles: string;
     tabReport: string;
     tabLogs: string;
     tabAssets: string;
     noLogs: string;
     noAssets: string;
     noReport: string;
+    noAiCalls: string;
+    noFiles: string;
+    selectFilePrompt: string;
     openUe5: string;
     downloadZip: string;
     exportWin64: string;
@@ -79,12 +96,17 @@ const UI_COPY: Record<
     stopBtn: 'إيقاف',
     stoppedNote: 'تم إيقاف عملية الإنشاء بأمان.',
     tabPhases: 'المراحل (10)',
+    tabAi: 'استدعاءات AI',
+    tabFiles: 'الملفات المولدة',
     tabReport: 'تقرير الاختبارات',
     tabLogs: 'السجل',
     tabAssets: 'الأصول',
     noLogs: 'لا توجد سجلات تنفيذ مسجلة.',
     noAssets: 'لم يتم تصدير ملفات FBX بعد (تتطلب Blender على الجهاز المحلي).',
     noReport: 'تقرير القبول غير متاح لهذه العملية.',
+    noAiCalls: 'لم تُسجَّل استدعاءات لنماذج الذكاء الاصطناعي المحلية.',
+    noFiles: 'لا توجد قائمة ملفات متاحة.',
+    selectFilePrompt: 'اختر أي ملف من القائمة لمعاينة محتواه الفعلي وبصمة SHA-256.',
     openUe5: 'فتح المشروع في Unreal Engine 5',
     downloadZip: 'تنزيل مشروع UE5 (.zip)',
     exportWin64: 'تصدير نسخة Windows',
@@ -109,12 +131,17 @@ const UI_COPY: Record<
     stopBtn: 'Stop',
     stoppedNote: 'Generation stopped safely.',
     tabPhases: 'Phases (10)',
+    tabAi: 'AI Calls',
+    tabFiles: 'Generated Files',
     tabReport: 'Test Report',
     tabLogs: 'Logs',
     tabAssets: 'Assets',
     noLogs: 'No execution logs recorded.',
     noAssets: 'No exported FBX files yet (requires local Blender).',
     noReport: 'Acceptance report unavailable for this run.',
+    noAiCalls: 'No local AI model calls recorded.',
+    noFiles: 'No generated file list available.',
+    selectFilePrompt: 'Select any generated file to inspect source content and SHA-256 checksum.',
     openUe5: 'Open in Unreal Engine 5',
     downloadZip: 'Download UE5 Project (.zip)',
     exportWin64: 'Export Windows Build',
@@ -139,12 +166,17 @@ const UI_COPY: Record<
     stopBtn: 'Arrêter',
     stoppedNote: 'Génération arrêtée proprement.',
     tabPhases: 'Phases (10)',
+    tabAi: 'Appels IA',
+    tabFiles: 'Fichiers générés',
     tabReport: 'Rapport de tests',
     tabLogs: 'Journaux',
     tabAssets: 'Assets',
     noLogs: 'Aucun journal d’exécution.',
     noAssets: 'Aucun fichier FBX exporté (nécessite Blender en local).',
     noReport: 'Rapport d’acceptation indisponible.',
+    noAiCalls: 'Aucun appel aux modèles IA locaux enregistré.',
+    noFiles: 'Aucun fichier répertorié.',
+    selectFilePrompt: 'Sélectionnez un fichier pour inspecter son code source et son empreinte SHA-256.',
     openUe5: 'Ouvrir dans Unreal Engine 5',
     downloadZip: 'Télécharger le projet UE5 (.zip)',
     exportWin64: 'Exporter pour Windows',
@@ -160,12 +192,28 @@ function statusBadgeClasses(status: AcceptanceTestStatus): string {
   return 'text-[#94A3B8] border-[#334155] bg-[#1E293B]/60';
 }
 
-export function CreateGameScreen() {
-  const [lang, setLang] = useState<Language>('ar');
+function aiStatusClasses(status: AICallRecord['status']): string {
+  if (status === 'SUCCESS') return 'text-[#4ADE80] border-[#16A34A]/40 bg-[#16A34A]/10';
+  if (status === 'AI_GENERATION_BLOCKED') return 'text-[#FDE68A] border-[#D97706]/40 bg-[#D97706]/10';
+  return 'text-[#FCA5A5] border-[#DC2626]/40 bg-[#DC2626]/10';
+}
+
+export function CreateGameScreen({
+  lang: controlledLang,
+  onChangeLang,
+}: CreateGameScreenProps = {}) {
+  const [internalLang, setInternalLang] = useState<Language>('ar');
+  const lang = controlledLang ?? internalLang;
+  const setLang = (next: Language) => {
+    if (onChangeLang) onChangeLang(next);
+    else setInternalLang(next);
+  };
+
   const [profile, setProfile] = useState<QualityProfile>('standard');
   const [prompt, setPrompt] = useState('');
   const [isBuilding, setIsBuilding] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [compat, setCompat] = useState<SystemCompatibilitySummary | null>(null);
   const [clarification, setClarification] =
     useState<ClarificationQuestion | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>('');
@@ -175,6 +223,7 @@ export function CreateGameScreen() {
     assets: [],
     percent: 0,
     currentPhaseKey: null,
+    aiCalls: [],
   });
   const [result, setResult] = useState<{
     project?: GameProjectRecord;
@@ -182,11 +231,16 @@ export function CreateGameScreen() {
     nativeZipPath?: string | null;
   } | null>(null);
   const [activeTab, setActiveTab] = useState<ResultTab>('phases');
+  const [selectedFile, setSelectedFile] = useState<{ path: string; content: string; loading: boolean; error?: string } | null>(null);
   const [win64Msg, setWin64Msg] = useState<string | null>(null);
   const [packagingWin64, setPackagingWin64] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
   const t = UI_COPY[lang];
+
+  useEffect(() => {
+    getSystemCompatibilitySummary().then(setCompat).catch(() => undefined);
+  }, []);
 
   const handleStop = () => {
     abortRef.current?.abort();
@@ -205,12 +259,14 @@ export function CreateGameScreen() {
     setIsBuilding(true);
     setErrorMsg(null);
     setWin64Msg(null);
+    setSelectedFile(null);
     setProgress({
       phases: create10ExecutionPhases(),
       logs: [],
       assets: [],
       percent: 0,
       currentPhaseKey: 'ANALYZE',
+      aiCalls: [],
     });
 
     try {
@@ -252,6 +308,22 @@ export function CreateGameScreen() {
     }
   };
 
+  const handleInspectFile = async (relPath: string) => {
+    if (!result?.project) return;
+    setSelectedFile({ path: relPath, content: '', loading: true });
+    try {
+      const loaded = await fetchProjectFileContent(result.project.slug, relPath);
+      setSelectedFile({ path: loaded.relativePath, content: loaded.content, loading: false });
+    } catch (err) {
+      setSelectedFile({
+        path: relPath,
+        content: '',
+        loading: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleExportWin64 = async () => {
     if (!result?.project) return;
     setPackagingWin64(true);
@@ -275,10 +347,15 @@ export function CreateGameScreen() {
     setClarification(null);
     setErrorMsg(null);
     setWin64Msg(null);
+    setSelectedFile(null);
   };
 
   const languageBar = (
-    <div className="absolute top-5 end-5 flex items-center gap-1 border border-[#1E293B] bg-[#0F1520] rounded-lg p-1" role="group" aria-label="Language">
+    <div
+      className="fixed top-5 end-5 z-20 flex items-center gap-1 border border-[#1E293B] bg-[#0F1520] rounded-lg p-1"
+      role="group"
+      aria-label="Language"
+    >
       {(['ar', 'en', 'fr'] as Language[]).map((code) => (
         <button
           key={code}
@@ -316,6 +393,17 @@ export function CreateGameScreen() {
               GAMEFORGE AI
             </h1>
             <p className="text-lg md:text-xl text-[#CBD5E1]">{t.subtitle}</p>
+            {compat && (
+              <div className="inline-flex flex-wrap items-center justify-center gap-3 text-[11px] font-mono text-[#94A3B8] bg-[#0F1520] border border-[#1E293B] rounded-lg px-3 py-1.5" dir="ltr">
+                <span>{compat.profileLabel}</span>
+                <span>·</span>
+                <span>{compat.totalRamGb}GB RAM</span>
+                <span>·</span>
+                <span>{compat.ue5Found ? `UE ${compat.ue5Version ?? '5.x'}` : 'UE5: NOT_INSTALLED'}</span>
+                <span>·</span>
+                <span>{compat.ollamaRunning ? 'OLLAMA: ONLINE' : 'OLLAMA: OFFLINE'}</span>
+              </div>
+            )}
           </div>
 
           <div className="text-start space-y-3">
@@ -363,7 +451,7 @@ export function CreateGameScreen() {
     );
   }
 
-  // Single targeted clarification question when prompt has a genuine conflict/gap
+  // Single targeted clarification question
   if (clarification && !isBuilding && !result) {
     const qText = lang === 'ar' ? clarification.question.ar : clarification.question.en;
     const rText = lang === 'ar' ? clarification.reason.ar : clarification.reason.en;
@@ -413,7 +501,7 @@ export function CreateGameScreen() {
     );
   }
 
-  // Real-time 10-Phase Execution View (no fake timers)
+  // Real-time 10-Phase SSE Execution View
   if (isBuilding) {
     const doneCount = progress.phases.filter(
       (p) => p.status !== 'pending' && p.status !== 'running',
@@ -434,7 +522,7 @@ export function CreateGameScreen() {
             <p className="text-xs text-[#94A3B8]">
               {activePhase
                 ? `${activePhase.key} · ${activePhase.title[lang]}`
-                : t.completedCount(doneCount, progress.phases.length)}
+                : progress.detail || t.completedCount(doneCount, progress.phases.length)}
             </p>
           </div>
 
@@ -487,6 +575,11 @@ export function CreateGameScreen() {
   const report = result?.trace.acceptanceReport;
   const logs = result?.trace.executionLogs ?? [];
   const assets = result?.trace.createdAssets ?? [];
+  const aiCalls = result?.trace.aiCalls ?? [];
+  const generatedFiles = result?.trace.generatedFilePaths ?? [];
+  const checksumMap = new Map(
+    (result?.trace.checksums ?? []).map((c) => [c.file, c]),
+  );
 
   return (
     <main
@@ -495,11 +588,37 @@ export function CreateGameScreen() {
     >
       {languageBar}
       {result && (
-        <div className="w-full max-w-3xl space-y-6">
-          <div className="text-center space-y-2">
+        <div className="w-full max-w-4xl space-y-6">
+          <div className="text-center space-y-2.5">
             <h1 className="font-display text-3xl font-bold text-white">
               {result.project?.name ?? 'GAMEFORGE AI'}
             </h1>
+            <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] font-mono" dir="ltr">
+              {result.trace.qualityTier && (
+                <span className="px-2.5 py-0.5 rounded border border-[#3B82F6]/40 bg-[#2563EB]/15 text-[#93C5FD]">
+                  Tier: {result.trace.qualityTier}
+                </span>
+              )}
+              {result.trace.aiGenerationStatus && (
+                <span
+                  className={`px-2.5 py-0.5 rounded border ${
+                    result.trace.aiGenerationStatus === 'SUCCESS'
+                      ? 'border-[#16A34A]/40 bg-[#16A34A]/10 text-[#4ADE80]'
+                      : result.trace.aiGenerationStatus === 'PARTIAL'
+                      ? 'border-[#D97706]/40 bg-[#D97706]/10 text-[#FDE68A]'
+                      : 'border-[#D97706]/40 bg-[#D97706]/10 text-[#FDE68A]'
+                  }`}
+                >
+                  AI: {result.trace.aiGenerationStatus}
+                </span>
+              )}
+              {result.trace.checksums && result.trace.checksums.length > 0 && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded border border-[#334155] bg-[#0F1520] text-[#CBD5E1]">
+                  <ShieldCheck className="w-3 h-3 text-[#4ADE80]" />
+                  <span>{result.trace.checksums.length} SHA-256 verified</span>
+                </span>
+              )}
+            </div>
             <p className="text-sm text-[#94A3B8] leading-relaxed">
               {lang === 'ar'
                 ? result.trace.finalSummary.ar
@@ -544,6 +663,8 @@ export function CreateGameScreen() {
             {(
               [
                 { id: 'phases', label: t.tabPhases, icon: CheckCircle2 },
+                { id: 'ai', label: `${t.tabAi} (${aiCalls.length})`, icon: Cpu },
+                { id: 'files', label: `${t.tabFiles} (${generatedFiles.length})`, icon: FileCode2 },
                 { id: 'report', label: t.tabReport, icon: ClipboardCheck },
                 { id: 'logs', label: t.tabLogs, icon: Terminal },
                 { id: 'assets', label: `${t.tabAssets} (${assets.length})`, icon: Box },
@@ -555,7 +676,7 @@ export function CreateGameScreen() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                     activeTab === tab.id
                       ? 'bg-[#2563EB] text-white'
                       : 'text-[#94A3B8] hover:text-white hover:bg-[#0F1520]'
@@ -602,22 +723,108 @@ export function CreateGameScreen() {
                   </div>
                 </div>
               ))}
-              {phases.length === 0 &&
-                result.trace.steps.map((step) => (
-                  <div
-                    key={step.id}
-                    className="px-4 py-3 flex items-start justify-between gap-4"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-white">
-                        {step.id}. {lang === 'ar' ? step.title.ar : step.title.en}
+            </div>
+          )}
+
+          {activeTab === 'ai' && (
+            <div
+              className="border border-[#1E293B] bg-[#0F1520] rounded-xl divide-y divide-[#1E293B] max-h-[360px] overflow-y-auto"
+              dir="ltr"
+            >
+              {aiCalls.length > 0 ? (
+                aiCalls.map((call) => (
+                  <div key={call.id} className="px-4 py-3 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="font-medium text-white flex items-center gap-2 min-w-0">
+                        <span className="font-mono uppercase text-[10px] px-1.5 py-0.5 rounded bg-[#1E293B] text-[#CBD5E1]">
+                          {call.role}
+                        </span>
+                        <span className="font-mono text-[#93C5FD] truncate">{call.modelTag}</span>
+                        <span className="text-[#94A3B8] truncate">— {call.task}</span>
                       </div>
-                      <p className="text-xs text-[#94A3B8] mt-0.5" dir="ltr">
-                        {step.detail}
+                      <span
+                        className={`shrink-0 px-2 py-0.5 text-[10px] font-mono rounded border ${aiStatusClasses(call.status)}`}
+                      >
+                        {call.status}
+                      </span>
+                    </div>
+                    {call.error && (
+                      <p className="text-[11px] text-[#FDE68A]">{call.error}</p>
+                    )}
+                    {call.generatedFilePaths.length > 0 && (
+                      <p className="text-[11px] font-mono text-[#86EFAC]">
+                        Files: {call.generatedFilePaths.join(', ')}
                       </p>
+                    )}
+                    <div className="text-[10px] font-mono text-[#64748B]">
+                      {call.durationMs}ms · {call.timestamp}
                     </div>
                   </div>
-                ))}
+                ))
+              ) : (
+                <div className="p-6 text-center text-xs text-[#94A3B8]">
+                  {t.noAiCalls}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'files' && (
+            <div
+              className="grid grid-cols-1 md:grid-cols-2 gap-3"
+              dir="ltr"
+            >
+              <div className="border border-[#1E293B] bg-[#0F1520] rounded-xl divide-y divide-[#1E293B] max-h-[360px] overflow-y-auto">
+                {generatedFiles.length > 0 ? (
+                  generatedFiles.map((filePath) => {
+                    const cs = checksumMap.get(filePath);
+                    const active = selectedFile?.path === filePath;
+                    return (
+                      <button
+                        key={filePath}
+                        type="button"
+                        onClick={() => handleInspectFile(filePath)}
+                        className={`w-full text-left px-3.5 py-2.5 text-xs transition-colors cursor-pointer ${
+                          active ? 'bg-[#2563EB]/20 text-white' : 'hover:bg-[#141C2B] text-[#CBD5E1]'
+                        }`}
+                      >
+                        <div className="font-mono truncate">{filePath}</div>
+                        {cs && (
+                          <div className="text-[10px] font-mono text-[#64748B] truncate mt-0.5">
+                            {cs.bytes} B · sha256:{cs.sha256.slice(0, 14)}...
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })
+                ) : (
+                  <div className="p-6 text-center text-xs text-[#94A3B8]">{t.noFiles}</div>
+                )}
+              </div>
+
+              <div className="border border-[#1E293B] bg-[#090C12] rounded-xl p-3 max-h-[360px] overflow-y-auto font-mono text-[11px] text-[#CBD5E1]">
+                {!selectedFile ? (
+                  <div className="h-full flex items-center justify-center text-center text-[#64748B] p-4">
+                    {t.selectFilePrompt}
+                  </div>
+                ) : selectedFile.loading ? (
+                  <div className="flex items-center justify-center p-6 text-[#94A3B8] gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Loading {selectedFile.path}...</span>
+                  </div>
+                ) : selectedFile.error ? (
+                  <div className="text-[#FCA5A5] p-3">{selectedFile.error}</div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="text-[10px] text-[#93C5FD] border-b border-[#1E293B] pb-1.5 truncate">
+                      {selectedFile.path}
+                    </div>
+                    <pre className="whitespace-pre-wrap break-words leading-relaxed">
+                      {selectedFile.content}
+                    </pre>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
