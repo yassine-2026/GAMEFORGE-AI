@@ -197,8 +197,8 @@ def validate_tauri_rust_commands(src_dir: Path, runtime_client_path: Path) -> Li
     if len(cmd_defs) != len(set(cmd_defs)):
         dupes = sorted({name for name in cmd_defs if cmd_defs.count(name) > 1})
         errors.append(f"Duplicate #[tauri::command] definitions in commands.rs: {dupes}")
-    if len(cmd_defs) != 21:
-        errors.append(f"Expected 21 Tauri commands in commands.rs, found {len(cmd_defs)}: {cmd_defs}")
+    if len(cmd_defs) != 31:
+        errors.append(f"Expected 31 Tauri commands in commands.rs, found {len(cmd_defs)}: {cmd_defs}")
 
     # Guard 5: tauri::generate_handler![...] matches commands.rs 1:1 with qualified paths
     handler_match = re.search(r"tauri::generate_handler!\s*\[(.*?)\]", lib_text, re.DOTALL)
@@ -236,6 +236,12 @@ def validate_tauri_rust_commands(src_dir: Path, runtime_client_path: Path) -> Li
         unknown = [name for name in invoked if name not in registered]
         if unknown:
             errors.append(f"runtimeClient.ts invokes unregistered Tauri commands: {unknown}")
+
+    # Guard 7: Verify Poly Haven HTTPS allowlist, User-Agent, and tray persistence in Rust
+    if "GAMEFORGE-AI/1.0 (local UE5 game studio)" not in lib_text:
+        errors.append("lib.rs missing explicit POLY_HAVEN_USER_AGENT constant.")
+    if "validate_polyhaven_https_url" not in lib_text or "validate_polyhaven_https_url" not in commands_text:
+        errors.append("Rust must enforce validate_polyhaven_https_url across lib.rs and commands.rs.")
 
     return errors
 

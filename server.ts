@@ -1,8 +1,17 @@
+import { execFile } from 'node:child_process';
 import express from 'express';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { ApplicationCore } from './src/core/appCore.ts';
+import { POLY_HAVEN_ATTRIBUTION } from './src/core/assetLibrary.ts';
+import {
+  cacheStarterPolyHavenPack,
+  ensureAssetVaultStructure,
+  getDefaultAssetVaultRoot,
+  scanAssetVault,
+} from './src/core/assetVaultFs.ts';
 import { isTrustedOrigin } from './src/core/security.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -166,11 +175,131 @@ async function startServer() {
     });
   });
 
-  // 4. List all generated projects on disk
+  // 4. List all generated projects on disk (enriched with trace & acceptanceReport)
   app.get('/api/projects', (_req, res) => {
     try {
-      const projects = core.projectManager.listProjects();
+      const projects = core.projectManager.listProjects().map((record) => {
+        let trace: unknown = null;
+        let acceptanceReport: unknown = null;
+        try {
+          trace = JSON.parse(core.projectManager.readProjectFile(record.slug, 'pipeline_state.json'));
+        } catch {
+          trace = null;
+        }
+        try {
+          acceptanceReport = JSON.parse(core.projectManager.readProjectFile(record.slug, 'acceptance_report.json'));
+        } catch {
+          acceptanceReport = null;
+        }
+        return {
+          ...record,
+          trace,
+          acceptanceReport,
+        };
+      });
       res.json({ projects });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // 4.1 Persistent Background Jobs & Resume
+  app.get('/api/jobs', (_req, res) => {
+    try {
+      res.json(core.getJobState());
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/jobs/:id/resume', (req, res) => {
+    try {
+      const resumed = core.resumeIncompleteJob(req.params.id);
+      res.status(resumed.started ? 202 : 400).json(resumed);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // 4.2 Asset Vault Scan & Poly Haven CC0 Starter Pack Download (zero API key required)
+  app.get('/api/vault', (_req, res) => {
+    try {
+      const manifest = scanAssetVault();
+      res.json({
+        manifest,
+        attribution: `${POLY_HAVEN_ATTRIBUTION} (CC0)`,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/vault/download-starter', async (_req, res) => {
+    try {
+      ensureAssetVaultStructure();
+      const result = await cacheStarterPolyHavenPack();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // 4.3 Open allowed local workspace/vault directory
+  app.post('/api/system/open-folder', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { targetPath?: string };
+      const rawTarget = typeof body.targetPath === 'string' ? body.targetPath.trim() : 'projects';
+      const projectsRoot = path.resolve(core.projectManager.getProjectsRoot());
+      const vaultRoot = path.resolve(getDefaultAssetVaultRoot());
+      const homeStudioRoot = path.resolve(os.homedir(), '.GameForgeAI');
+      const dataRoot = path.resolve(projectsRoot, '..');
+
+      let resolved = projectsRoot;
+      if (rawTarget.toLowerCase() === 'vault') {
+        ensureAssetVaultStructure();
+        resolved = vaultRoot;
+      } else if (rawTarget.toLowerCase() === 'projects' || rawTarget === '') {
+        fs.mkdirSync(projectsRoot, { recursive: true });
+        resolved = projectsRoot;
+      } else {
+        const candidate = path.resolve(rawTarget);
+        const allowedRoots = [projectsRoot, vaultRoot, homeStudioRoot, dataRoot];
+        const ok = allowedRoots.some(
+          (r) => candidate === r || candidate.startsWith(`${r}${path.sep}`),
+        );
+        if (!ok) {
+          res.status(403).json({
+            error: 'Requested path is outside allowed GameForgeAI workspace or ~/.GameForgeAI directories.',
+          });
+          return;
+        }
+        resolved = candidate;
+      }
+
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        res.status(404).json({ error: 'Target folder does not exist.' });
+        return;
+      }
+
+      if (process.platform === 'win32') {
+        execFile('explorer.exe', [resolved], { windowsHide: true }, () => undefined);
+      } else if (process.platform === 'darwin') {
+        execFile('open', [resolved], () => undefined);
+      } else if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
+        execFile('xdg-open', [resolved], () => undefined);
+      }
+
+      res.json({ ok: true, path: resolved });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : String(err),
@@ -295,6 +424,65 @@ async function startServer() {
     req.on('close', () => {
       unsubscribe();
     });
+  });
+
+  // 6.1 Modify existing project from follow-up prompt (sync & background SSE)
+  app.post('/api/projects/:slug/modify', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { modificationPrompt?: string; economyMode?: boolean };
+      if (!body.modificationPrompt || typeof body.modificationPrompt !== 'string' || body.modificationPrompt.trim().length < 4) {
+        res.status(400).json({ error: 'Please describe the requested modification (minimum 4 characters).' });
+        return;
+      }
+      const result = await core.modifyGameProject({
+        projectSlug: req.params.slug,
+        modificationPrompt: body.modificationPrompt.trim(),
+        economyMode: Boolean(body.economyMode),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/projects/:slug/modify/start', (req, res) => {
+    const body = (req.body ?? {}) as { modificationPrompt?: string; economyMode?: boolean };
+    if (!body.modificationPrompt || typeof body.modificationPrompt !== 'string' || body.modificationPrompt.trim().length < 4) {
+      res.status(400).json({ error: 'Please describe the requested modification (minimum 4 characters).' });
+      return;
+    }
+    const started = core.startProjectModifyTask({
+      projectSlug: req.params.slug,
+      modificationPrompt: body.modificationPrompt.trim(),
+      economyMode: Boolean(body.economyMode),
+    });
+    if (started.conflict) {
+      res.status(409).json({
+        error: started.message ?? 'A game pipeline run is already in progress.',
+        runId: started.runId,
+        conflict: true,
+      });
+      return;
+    }
+    res.status(202).json(started);
+  });
+
+  // 6.2 Delete saved project safely
+  app.delete('/api/projects/:slug', (req, res) => {
+    try {
+      const deleted = core.projectManager.deleteProject(req.params.slug);
+      if (!deleted) {
+        res.status(404).json({ error: 'Project not found.' });
+        return;
+      }
+      res.json({ deleted: true, slug: req.params.slug });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   });
 
   // 6. Get specific project metadata, file list, and saved trace/acceptance artifacts

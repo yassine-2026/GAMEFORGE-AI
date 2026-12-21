@@ -1,18 +1,25 @@
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use sysinfo::{Disks, System};
+use tauri::Emitter;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
 use crate::{
-    classify_hardware_profile, ensure_path_inside_project, find_packaged_win64_exe,
-    infer_gpu_vendor, inspect_ue_root, parse_launcher_installed_dat, studio_paths_internal,
-    validate_local_ollama_endpoint, validate_model_tag, validate_project_name,
-    validate_windows_cmd_arg, validate_winget_package, CommandExecutionOutput, ExportedAssetInfo,
-    InstallStateRecord, OllamaStatusSnapshot, ProjectFileInput, StudioPaths, ToolchainSnapshot,
-    UnrealInstallation, WindowsHardwareSnapshot, OLLAMA_DEFAULT_ENDPOINT,
+    asset_vault_root_dir, classify_hardware_profile, ensure_path_inside_project,
+    ensure_vault_path_safe, find_packaged_win64_exe, gameforge_home_dir, infer_gpu_vendor,
+    inspect_ue_root, job_state_file_path, parse_launcher_installed_dat, read_job_state_from_path,
+    studio_paths_internal, validate_local_ollama_endpoint, validate_model_tag,
+    validate_polyhaven_https_url, validate_project_name, validate_windows_cmd_arg,
+    validate_winget_package, ActiveJobTracker, AssetVaultManifestRust, CommandExecutionOutput,
+    ExportedAssetInfo, InstallStateRecord, JobStateStore, OllamaStatusSnapshot,
+    PbrTextureSetRust, PolyHavenDownloadProgress, ProjectFileInput, StudioPaths,
+    ToolchainSnapshot, UnrealInstallation, VaultAssetEntryRust, WindowsHardwareSnapshot,
+    MAX_POLYHAVEN_DOWNLOAD_BYTES, OLLAMA_DEFAULT_ENDPOINT, POLY_HAVEN_USER_AGENT,
 };
 
 fn read_latest_ue_log(project_root: &Path) -> String {
@@ -44,7 +51,8 @@ pub fn get_studio_paths() -> Result<StudioPaths, String> {
     std::fs::create_dir_all(&paths.data_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&paths.projects_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&paths.models_root).map_err(|e| e.to_string())?;
-    let vault_root = PathBuf::from(&paths.data_root).join("asset_vault");
+    std::fs::create_dir_all(gameforge_home_dir()).map_err(|e| e.to_string())?;
+    let vault_root = asset_vault_root_dir();
     std::fs::create_dir_all(&vault_root).map_err(|e| e.to_string())?;
     for sub in [
         "vehicles",
@@ -998,4 +1006,740 @@ pub fn launch_ue5_project(
         .spawn()
         .map_err(|e| format!("Failed to launch Unreal Editor: {}", e))?;
     Ok(true)
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn classify_vault_kind(ext: &str) -> Option<&'static str> {
+    match ext {
+        ".uasset" => Some("uasset"),
+        ".fbx" | ".glb" | ".gltf" | ".obj" => Some("mesh"),
+        ".hdr" | ".exr" => Some("hdri"),
+        ".png" | ".jpg" | ".jpeg" | ".tga" => Some("texture"),
+        ".wav" | ".ogg" | ".mp3" => Some("audio"),
+        _ => None,
+    }
+}
+
+fn infer_texture_role_rust(file_name: &str) -> &'static str {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains("albedo") || lower.contains("basecolor") || lower.contains("_diff") || lower.contains("_col") {
+        "albedo"
+    } else if lower.contains("normal") || lower.contains("nor_gl") || lower.contains("nor_dx") {
+        "normal"
+    } else if lower.contains("roughness") || lower.contains("_rough") {
+        "roughness"
+    } else if lower.contains("metallic") || lower.contains("_metal") {
+        "metallic"
+    } else if lower.contains("_orm") || lower.contains("_arm") {
+        "orm"
+    } else {
+        "unknown"
+    }
+}
+
+fn strip_texture_suffix_rust(stem: &str) -> String {
+    let suffixes = [
+        "_Albedo",
+        "_BaseColor",
+        "_diff",
+        "_col",
+        "_Normal",
+        "_nor_gl",
+        "_nor_dx",
+        "_Roughness",
+        "_rough",
+        "_Metallic",
+        "_metal",
+        "_ORM",
+        "_arm",
+    ];
+    let lower = stem.to_ascii_lowercase();
+    for s in suffixes {
+        if let Some(pos) = lower.rfind(&s.to_ascii_lowercase()) {
+            return stem[..pos].to_string();
+        }
+    }
+    stem.to_string()
+}
+
+fn build_vault_manifest_sync() -> Result<AssetVaultManifestRust, String> {
+    let vault_root = asset_vault_root_dir();
+    std::fs::create_dir_all(&vault_root).map_err(|e| e.to_string())?;
+    let subdirs = [
+        "vehicles",
+        "environments",
+        "props",
+        "textures",
+        "hdri",
+        "audio",
+        "cache",
+        "generated",
+    ];
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for sub in subdirs {
+        std::fs::create_dir_all(vault_root.join(sub)).map_err(|e| e.to_string())?;
+        counts.insert(sub.to_string(), 0);
+    }
+
+    let mut entries: Vec<VaultAssetEntryRust> = Vec::new();
+    fn walk_vault(
+        vault_root: &Path,
+        category: &str,
+        dir: &Path,
+        entries: &mut Vec<VaultAssetEntryRust>,
+        counts: &mut BTreeMap<String, usize>,
+    ) -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Ok(());
+            }
+        }
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for item in read_dir.flatten() {
+            let path = item.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk_vault(vault_root, category, &path, entries, counts)?;
+                continue;
+            }
+            if !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+            let Some(kind) = classify_vault_kind(&ext) else {
+                continue;
+            };
+            let file_name = item.file_name().to_string_lossy().to_string();
+            let rel_path = path
+                .strip_prefix(vault_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = if rel_path.contains("/polyhaven/") || rel_path.starts_with("cache/polyhaven/") {
+                "polyhaven"
+            } else if category == "generated" {
+                "external_3d"
+            } else {
+                "local_vault"
+            };
+            let license = match source {
+                "polyhaven" => "CC0",
+                "external_3d" => "GENERATED_LOCAL",
+                _ => "USER_SUPPLIED",
+            };
+            let base = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("asset");
+            let tags: Vec<String> = base
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| s.len() >= 2)
+                .map(String::from)
+                .collect();
+            let sha256 = sha256_file_hex(&path).unwrap_or_default();
+            let id_raw = format!("{}_{}", category, base);
+            let id: String = id_raw
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .collect();
+            let texture_role = if kind == "texture" {
+                Some(infer_texture_role_rust(&file_name).to_string())
+            } else {
+                None
+            };
+
+            entries.push(VaultAssetEntryRust {
+                id,
+                file_name,
+                relative_path: rel_path,
+                absolute_path: path.to_string_lossy().to_string(),
+                category: category.to_string(),
+                kind: kind.to_string(),
+                extension: ext,
+                size_bytes: meta.len(),
+                sha256,
+                source: source.to_string(),
+                license: license.to_string(),
+                tags,
+                texture_role,
+            });
+            *counts.entry(category.to_string()).or_insert(0) += 1;
+        }
+        Ok(())
+    }
+
+    for sub in subdirs {
+        walk_vault(&vault_root, sub, &vault_root.join(sub), &mut entries, &mut counts)?;
+    }
+    entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    let mut pbr_map: BTreeMap<String, PbrTextureSetRust> = BTreeMap::new();
+    for entry in &entries {
+        if entry.kind != "texture" {
+            continue;
+        }
+        let stem_raw = Path::new(&entry.file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let set_name = strip_texture_suffix_rust(stem_raw);
+        if set_name.is_empty() {
+            continue;
+        }
+        let pbr = pbr_map.entry(set_name.clone()).or_insert_with(|| PbrTextureSetRust {
+            set_name,
+            albedo_path: None,
+            normal_path: None,
+            roughness_path: None,
+            metallic_path: None,
+            orm_path: None,
+        });
+        match entry.texture_role.as_deref() {
+            Some("albedo") => pbr.albedo_path = Some(entry.absolute_path.clone()),
+            Some("normal") => pbr.normal_path = Some(entry.absolute_path.clone()),
+            Some("roughness") => pbr.roughness_path = Some(entry.absolute_path.clone()),
+            Some("metallic") => pbr.metallic_path = Some(entry.absolute_path.clone()),
+            Some("orm") => pbr.orm_path = Some(entry.absolute_path.clone()),
+            _ => {}
+        }
+    }
+
+    let scanned_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| format!("{}", d.as_secs()))
+        .unwrap_or_else(|_| "0".to_string());
+
+    let manifest = AssetVaultManifestRust {
+        schema_version: "1.0".to_string(),
+        vault_root: vault_root.to_string_lossy().to_string(),
+        scanned_at,
+        entries,
+        pbr_sets: pbr_map.into_values().collect(),
+        counts_by_category: counts,
+    };
+
+    let manifest_dest = ensure_vault_path_safe(&vault_root, "vault_manifest.json")?;
+    let json_text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    let tmp_path = vault_root.join("vault_manifest.json.tmp");
+    std::fs::write(&tmp_path, json_text.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, &manifest_dest).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+#[tauri::command]
+pub fn scan_asset_vault() -> Result<AssetVaultManifestRust, String> {
+    build_vault_manifest_sync()
+}
+
+async fn download_polyhaven_file_to_vault(
+    app: &tauri::AppHandle,
+    rel_out: &str,
+    asset_name: &str,
+    category: &str,
+    kind: &str,
+    file_url: &str,
+) -> Result<VaultAssetEntryRust, String> {
+    let valid_url = validate_polyhaven_https_url(file_url)?;
+    let vault_root = asset_vault_root_dir();
+    let dest_abs = ensure_vault_path_safe(&vault_root, rel_out)?;
+
+    if let Ok(meta) = std::fs::metadata(&dest_abs) {
+        if meta.is_file() && meta.len() > 0 {
+            let _ = app.emit(
+                "polyhaven-download-progress",
+                PolyHavenDownloadProgress {
+                    bytes_downloaded: meta.len(),
+                    total_bytes: Some(meta.len()),
+                    asset_name: asset_name.to_string(),
+                    percent: 100,
+                    status: "cached".to_string(),
+                },
+            );
+            let ext = dest_abs
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+            let sha256 = sha256_file_hex(&dest_abs)?;
+            return Ok(VaultAssetEntryRust {
+                id: format!("ph_{}", asset_name),
+                file_name: dest_abs
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(asset_name)
+                    .to_string(),
+                relative_path: rel_out.replace('\\', "/"),
+                absolute_path: dest_abs.to_string_lossy().to_string(),
+                category: category.to_string(),
+                kind: kind.to_string(),
+                extension: ext,
+                size_bytes: meta.len(),
+                sha256,
+                source: "polyhaven".to_string(),
+                license: "CC0".to_string(),
+                tags: vec!["polyhaven".to_string(), "cc0".to_string()],
+                texture_role: if kind == "texture" {
+                    Some(infer_texture_role_rust(asset_name).to_string())
+                } else {
+                    None
+                },
+            });
+        }
+    }
+
+    if let Some(parent) = dest_abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .user_agent(POLY_HAVEN_USER_AGENT)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut last_err = String::new();
+    let part_path = PathBuf::from(format!("{}.part", dest_abs.display()));
+
+    for _attempt in 0..2 {
+        match client.get(&valid_url).send().await {
+            Ok(mut resp) => {
+                if !resp.status().is_success() {
+                    last_err = format!("Poly Haven HTTP {}", resp.status());
+                    continue;
+                }
+                let total_bytes = resp.content_length();
+                if let Some(total) = total_bytes {
+                    if total > MAX_POLYHAVEN_DOWNLOAD_BYTES {
+                        return Err(format!(
+                            "Poly Haven file {} exceeds max allowed cap ({} bytes).",
+                            asset_name, total
+                        ));
+                    }
+                }
+                let mut file = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
+                let mut downloaded: u64 = 0;
+                let mut hasher = Sha256::new();
+
+                while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                    downloaded += chunk.len() as u64;
+                    if downloaded > MAX_POLYHAVEN_DOWNLOAD_BYTES {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(format!(
+                            "Poly Haven stream {} exceeded {} byte limit.",
+                            asset_name, MAX_POLYHAVEN_DOWNLOAD_BYTES
+                        ));
+                    }
+                    file.write_all(&chunk).map_err(|e| e.to_string())?;
+                    hasher.update(&chunk);
+                    let pct = total_bytes
+                        .filter(|t| *t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(99) as u32)
+                        .unwrap_or(50);
+                    let _ = app.emit(
+                        "polyhaven-download-progress",
+                        PolyHavenDownloadProgress {
+                            bytes_downloaded: downloaded,
+                            total_bytes,
+                            asset_name: asset_name.to_string(),
+                            percent: pct,
+                            status: "downloading".to_string(),
+                        },
+                    );
+                }
+
+                if downloaded == 0 {
+                    let _ = std::fs::remove_file(&part_path);
+                    last_err = "Poly Haven returned empty 0-byte payload.".to_string();
+                    continue;
+                }
+                file.flush().map_err(|e| e.to_string())?;
+                drop(file);
+                std::fs::rename(&part_path, &dest_abs).map_err(|e| e.to_string())?;
+
+                let sha256 = hex::encode(hasher.finalize());
+                let _ = app.emit(
+                    "polyhaven-download-progress",
+                    PolyHavenDownloadProgress {
+                        bytes_downloaded: downloaded,
+                        total_bytes: Some(downloaded),
+                        asset_name: asset_name.to_string(),
+                        percent: 100,
+                        status: "completed".to_string(),
+                    },
+                );
+
+                let ext = dest_abs
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                return Ok(VaultAssetEntryRust {
+                    id: format!("ph_{}", asset_name),
+                    file_name: dest_abs
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(asset_name)
+                        .to_string(),
+                    relative_path: rel_out.replace('\\', "/"),
+                    absolute_path: dest_abs.to_string_lossy().to_string(),
+                    category: category.to_string(),
+                    kind: kind.to_string(),
+                    extension: ext,
+                    size_bytes: downloaded,
+                    sha256,
+                    source: "polyhaven".to_string(),
+                    license: "CC0".to_string(),
+                    tags: vec!["polyhaven".to_string(), "cc0".to_string()],
+                    texture_role: if kind == "texture" {
+                        Some(infer_texture_role_rust(asset_name).to_string())
+                    } else {
+                        None
+                    },
+                });
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    let _ = app.emit(
+        "polyhaven-download-progress",
+        PolyHavenDownloadProgress {
+            bytes_downloaded: 0,
+            total_bytes: None,
+            asset_name: asset_name.to_string(),
+            percent: 0,
+            status: "failed".to_string(),
+        },
+    );
+    Err(format!("Poly Haven download error for {}: {}", asset_name, last_err))
+}
+
+fn find_first_https_url_in_json(val: &serde_json::Value, exts: &[&str]) -> Option<(String, String)> {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(url) = map.get("url").and_then(|u| u.as_str()) {
+                if url.starts_with("https://") {
+                    let lower = url.to_ascii_lowercase();
+                    for ext in exts {
+                        if lower.ends_with(ext) {
+                            return Some((url.to_string(), (*ext).to_string()));
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_first_https_url_in_json(child, exts) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_first_https_url_in_json(child, exts) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[tauri::command]
+pub async fn download_polyhaven_asset(
+    app: tauri::AppHandle,
+    asset_id: String,
+    category: String,
+    file_url: String,
+    file_name: String,
+) -> Result<VaultAssetEntryRust, String> {
+    let valid_cat = match category.as_str() {
+        "textures" | "hdri" | "vehicles" | "environments" | "props" | "cache" => category.as_str(),
+        _ => return Err(format!("Unsupported asset vault category: {}", category)),
+    };
+    let clean_name = file_name
+        .replace(['\\', '/'], "_")
+        .trim()
+        .to_string();
+    if clean_name.is_empty() || clean_name.contains("..") {
+        return Err("Invalid Poly Haven target file name.".to_string());
+    }
+    let rel_out = format!("cache/polyhaven/{}/{}_{}", valid_cat, asset_id, clean_name);
+    let kind = if valid_cat == "hdri" {
+        "hdri"
+    } else if valid_cat == "textures" {
+        "texture"
+    } else {
+        "mesh"
+    };
+    download_polyhaven_file_to_vault(&app, &rel_out, &clean_name, "cache", kind, &file_url).await
+}
+
+#[tauri::command]
+pub async fn download_polyhaven_starter_pack(
+    app: tauri::AppHandle,
+) -> Result<AssetVaultManifestRust, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent(POLY_HAVEN_USER_AGENT)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    // 1. Download 2K Asphalt & Rock PBR texture sets (CC0, zero API key required)
+    for tex_id in ["asphalt_02", "rock_face_03"] {
+        let meta_url = validate_polyhaven_https_url(&format!("https://api.polyhaven.com/files/{}", tex_id))?;
+        let Ok(resp) = client.get(&meta_url).send().await else {
+            continue;
+        };
+        let Ok(tree) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let channels = [
+            (&["Diffuse", "diff", "col", "Albedo"][..], "Albedo"),
+            (&["nor_gl", "nor_dx", "Normal"][..], "Normal"),
+            (&["Rough", "roughness"][..], "Roughness"),
+            (&["arm", "ARM"][..], "ORM"),
+        ];
+        for (keys, suffix) in channels {
+            for k in keys {
+                if let Some(node) = tree.get(*k) {
+                    let res_node = node.get("2k").or_else(|| node.get("1k")).unwrap_or(node);
+                    if let Some((url, ext)) = find_first_https_url_in_json(res_node, &[".png", ".jpg"]) {
+                        let fname = format!("{}_{}{}", tex_id, suffix, ext);
+                        let rel = format!("cache/polyhaven/textures/{}", fname);
+                        let _ = download_polyhaven_file_to_vault(
+                            &app,
+                            &rel,
+                            &fname,
+                            "cache",
+                            "texture",
+                            &url,
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Download 2K Daytime Sky HDRI (CC0, zero API key required)
+    let hdri_id = "kloofendal_48d_partly_cloudy_puresky";
+    if let Ok(meta_url) = validate_polyhaven_https_url(&format!("https://api.polyhaven.com/files/{}", hdri_id)) {
+        if let Ok(resp) = client.get(&meta_url).send().await {
+            if let Ok(tree) = resp.json::<serde_json::Value>().await {
+                let hdri_root = tree
+                    .get("hdri")
+                    .and_then(|h| h.get("2k").or_else(|| h.get("1k")))
+                    .unwrap_or(&tree);
+                if let Some((url, ext)) = find_first_https_url_in_json(hdri_root, &[".hdr", ".exr"]) {
+                    let fname = format!("{}_2k{}", hdri_id, ext);
+                    let rel = format!("cache/polyhaven/hdri/{}", fname);
+                    let _ = download_polyhaven_file_to_vault(
+                        &app,
+                        &rel,
+                        &fname,
+                        "cache",
+                        "hdri",
+                        &url,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    build_vault_manifest_sync()
+}
+
+#[tauri::command]
+pub fn load_job_state() -> Result<JobStateStore, String> {
+    let path = job_state_file_path();
+    let mut store = read_job_state_from_path(&path);
+    let mut changed = false;
+    for job in &mut store.jobs {
+        if job.status == "running" || job.status == "queued" {
+            job.status = "interrupted".to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_job_state(store.clone());
+    }
+    Ok(store)
+}
+
+#[tauri::command]
+pub fn save_job_state(store: JobStateStore) -> Result<(), String> {
+    let path = job_state_file_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json_text = serde_json::to_string_pretty(&store).map_err(|e| e.to_string())?;
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, json_text.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_active_background_jobs(
+    state: tauri::State<'_, ActiveJobTracker>,
+    count: usize,
+) -> Result<usize, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "Failed to lock ActiveJobTracker.".to_string())?;
+    *guard = count;
+    Ok(*guard)
+}
+
+#[tauri::command]
+pub fn list_saved_projects() -> Result<Vec<serde_json::Value>, String> {
+    let paths = studio_paths_internal();
+    let root = PathBuf::from(&paths.projects_root);
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut list: Vec<serde_json::Value> = Vec::new();
+    for entry in std::fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let meta_path = dir.join("project.meta.json");
+        if !meta_path.is_file() {
+            continue;
+        }
+        let Ok(raw_meta) = std::fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&raw_meta) else {
+            continue;
+        };
+        if let Ok(raw_trace) = std::fs::read_to_string(dir.join("pipeline_state.json")) {
+            if let Ok(trace) = serde_json::from_str::<serde_json::Value>(&raw_trace) {
+                record["trace"] = trace;
+            }
+        }
+        if let Ok(raw_acc) = std::fs::read_to_string(dir.join("acceptance_report.json")) {
+            if let Ok(acc) = serde_json::from_str::<serde_json::Value>(&raw_acc) {
+                record["acceptanceReport"] = acc;
+            }
+        }
+        list.push(record);
+    }
+    list.sort_by(|a, b| {
+        let ta = a.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+        let tb = b.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+        tb.cmp(ta)
+    });
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn delete_saved_project(project_slug: String) -> Result<bool, String> {
+    let safe_slug = validate_project_name(&project_slug.replace('-', "_"))?.to_lowercase();
+    let paths = studio_paths_internal();
+    let projects_root = PathBuf::from(&paths.projects_root);
+    let target = ensure_path_inside_project(&projects_root, &safe_slug)?;
+    if !target.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn open_folder_in_explorer(target_path: String) -> Result<bool, String> {
+    let paths = studio_paths_internal();
+    let home_root = gameforge_home_dir();
+    let vault_root = asset_vault_root_dir();
+
+    let resolved_target = if target_path.trim().eq_ignore_ascii_case("vault") {
+        std::fs::create_dir_all(&vault_root).map_err(|e| e.to_string())?;
+        vault_root
+    } else if target_path.trim().eq_ignore_ascii_case("projects") {
+        let p = PathBuf::from(&paths.projects_root);
+        std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+        p
+    } else {
+        PathBuf::from(target_path.trim())
+    };
+
+    if !resolved_target.is_dir() {
+        return Err("Target directory does not exist.".to_string());
+    }
+    let canonical = std::fs::canonicalize(&resolved_target).map_err(|e| e.to_string())?;
+    let allowed_roots = [
+        std::fs::canonicalize(&paths.data_root).ok(),
+        std::fs::canonicalize(&home_root).ok(),
+    ];
+    let is_allowed = allowed_roots
+        .into_iter()
+        .flatten()
+        .any(|root| canonical.starts_with(&root));
+    if !is_allowed {
+        return Err("Security policy: can only open directories inside GameForgeAI workspace or ~/.GameForgeAI.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn launch_epic_launcher() -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", "com.epicgames.launcher://"])
+            .spawn()
+            .map_err(|e| format!("Failed to launch Epic Games Launcher: {}", e))?;
+        return Ok(true);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(false)
+    }
 }

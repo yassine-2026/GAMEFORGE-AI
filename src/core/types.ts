@@ -520,3 +520,45 @@ export interface ProjectGenerationProgressEvent {
   timestamp: string;
 }
 
+export type BackgroundJobType = 'install' | 'create' | 'modify' | 'download_assets';
+
+export type BackgroundJobStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted';
+
+export interface BackgroundJobRecord {
+  jobId: string;
+  type: BackgroundJobType;
+  title: string;
+  projectSlug?: string;
+  phase: string;
+  prompt?: string;
+  promptHistory?: string[];
+  economyMode?: boolean;
+  status: BackgroundJobStatus;
+  percent: number;
+  detail: string;
+  createdAt: string;
+  updatedAt: string;
+  error?: string;
+}
+
+export interface JobStateStore {
+  schemaVersion: '1.0';
+  updatedAt: string;
+  jobs: BackgroundJobRecord[];
+}
+
+export interface PolyHavenDownloadProgress {
+  bytesDownloaded: number;
+  totalBytes: number | null;
+  assetName: string;
+  percent: number;
+  status: 'downloading' | 'completed' | 'failed' | 'cached';
+}
+
+

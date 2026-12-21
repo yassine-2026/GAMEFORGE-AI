@@ -1,9 +1,15 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use tauri::{Emitter, Manager};
 
 mod commands;
 
 pub(crate) const OLLAMA_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11434";
+pub const POLY_HAVEN_USER_AGENT: &str = "GAMEFORGE-AI/1.0 (local UE5 game studio)";
+pub const MAX_POLYHAVEN_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+pub struct ActiveJobTracker(pub std::sync::Mutex<usize>);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -94,6 +100,97 @@ pub struct StudioPaths {
     pub projects_root: String,
     pub models_root: String,
     pub install_state_path: String,
+    pub vault_root: String,
+    pub job_state_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolyHavenDownloadProgress {
+    pub bytes_downloaded: u64,
+    pub total_bytes: Option<u64>,
+    pub asset_name: String,
+    pub percent: u32,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultAssetEntryRust {
+    pub id: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub absolute_path: String,
+    pub category: String,
+    pub kind: String,
+    pub extension: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub source: String,
+    pub license: String,
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PbrTextureSetRust {
+    pub set_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albedo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orm_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetVaultManifestRust {
+    pub schema_version: String,
+    pub vault_root: String,
+    pub scanned_at: String,
+    pub entries: Vec<VaultAssetEntryRust>,
+    pub pbr_sets: Vec<PbrTextureSetRust>,
+    pub counts_by_category: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundJobRecord {
+    pub job_id: String,
+    #[serde(rename = "type")]
+    pub job_type: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_history: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub economy_mode: Option<bool>,
+    pub status: String,
+    pub percent: u32,
+    pub detail: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobStateStore {
+    pub schema_version: String,
+    pub updated_at: String,
+    pub jobs: Vec<BackgroundJobRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +422,20 @@ pub(crate) fn infer_gpu_vendor(name: &str) -> &'static str {
     }
 }
 
+pub(crate) fn gameforge_home_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")))
+        .join(".GameForgeAI")
+}
+
+pub(crate) fn asset_vault_root_dir() -> PathBuf {
+    gameforge_home_dir().join("asset_vault")
+}
+
+pub(crate) fn job_state_file_path() -> PathBuf {
+    gameforge_home_dir().join("job_state.json")
+}
+
 pub(crate) fn studio_paths_internal() -> StudioPaths {
     let base = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -332,12 +443,102 @@ pub(crate) fn studio_paths_internal() -> StudioPaths {
     let projects_root = base.join("projects");
     let models_root = base.join("models");
     let install_state_path = base.join("install_state.json");
+    let vault_root = asset_vault_root_dir();
+    let job_state_path = job_state_file_path();
     StudioPaths {
         data_root: base.to_string_lossy().to_string(),
         projects_root: projects_root.to_string_lossy().to_string(),
         models_root: models_root.to_string_lossy().to_string(),
         install_state_path: install_state_path.to_string_lossy().to_string(),
+        vault_root: vault_root.to_string_lossy().to_string(),
+        job_state_path: job_state_path.to_string_lossy().to_string(),
     }
+}
+
+/// Validates Poly Haven URLs strictly against HTTPS and `api.polyhaven.com` / `dl.polyhaven.org`.
+pub fn validate_polyhaven_https_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid empty or malformed Poly Haven URL.".to_string());
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(format!(
+            "Security violation: Poly Haven URL must use HTTPS ({})",
+            trimmed
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err(format!(
+            "Security violation: invalid Poly Haven host authority ({})",
+            trimmed
+        ));
+    }
+    let host = authority.to_ascii_lowercase();
+    if host != "api.polyhaven.com" && host != "dl.polyhaven.org" {
+        return Err(format!(
+            "Blocked non-allowlisted host '{}'. Only api.polyhaven.com and dl.polyhaven.org are permitted.",
+            host
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves a relative path inside `vault_root` while rejecting symlinks at any level.
+pub fn ensure_vault_path_safe(vault_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let clean_rel = validate_relative_path(rel)?;
+    if let Ok(meta) = std::fs::symlink_metadata(vault_root) {
+        if meta.file_type().is_symlink() {
+            return Err("Security violation: asset_vault root must not be a symlink.".to_string());
+        }
+    }
+    std::fs::create_dir_all(vault_root).map_err(|e| e.to_string())?;
+    let canonical_root = std::fs::canonicalize(vault_root)
+        .map_err(|e| format!("Invalid vault root: {}", e))?;
+
+    let mut cur = canonical_root.clone();
+    for comp in clean_rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Security violation: symbolic link forbidden inside asset_vault ({})",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    if !cur.starts_with(&canonical_root) {
+        return Err("Security violation: resolved path escapes asset_vault.".to_string());
+    }
+    Ok(cur)
+}
+
+pub(crate) fn read_job_state_from_path(path: &Path) -> JobStateStore {
+    let now = "1970-01-01T00:00:00Z".to_string();
+    if !path.is_file() {
+        return JobStateStore {
+            schema_version: "1.0".to_string(),
+            updated_at: now,
+            jobs: Vec::new(),
+        };
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<JobStateStore>(&raw).ok())
+        .unwrap_or(JobStateStore {
+            schema_version: "1.0".to_string(),
+            updated_at: now,
+            jobs: Vec::new(),
+        })
+}
+
+pub(crate) fn has_active_jobs_on_disk() -> bool {
+    let store = read_job_state_from_path(&job_state_file_path());
+    store
+        .jobs
+        .iter()
+        .any(|j| j.status == "running" || j.status == "queued")
 }
 
 pub(crate) fn inspect_ue_root(version: String, root: PathBuf) -> Option<UnrealInstallation> {
@@ -414,6 +615,103 @@ pub fn parse_launcher_installed_dat(json_text: &str) -> Vec<(String, PathBuf)> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(ActiveJobTracker(std::sync::Mutex::new(0)))
+        .setup(|app| {
+            let handle = app.handle();
+            let open_item = tauri::menu::MenuItem::with_id(
+                handle,
+                "open_studio",
+                "Open Studio",
+                true,
+                None::<&str>,
+            )?;
+            let jobs_item = tauri::menu::MenuItem::with_id(
+                handle,
+                "active_jobs",
+                "Active Jobs",
+                true,
+                None::<&str>,
+            )?;
+            let cancel_item = tauri::menu::MenuItem::with_id(
+                handle,
+                "cancel_jobs",
+                "Cancel",
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = tauri::menu::MenuItem::with_id(
+                handle,
+                "quit_app",
+                "Quit Completely",
+                true,
+                None::<&str>,
+            )?;
+            let menu = tauri::menu::Menu::with_items(
+                handle,
+                &[&open_item, &jobs_item, &cancel_item, &quit_item],
+            )?;
+
+            let mut tray_builder = tauri::tray::TrayIconBuilder::with_id("gameforge-tray")
+                .menu(&menu)
+                .tooltip("GAMEFORGE AI — Background Studio")
+                .on_menu_event(|app_handle, event| {
+                    let reveal_main = || {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    };
+                    match event.id().as_ref() {
+                        "open_studio" => {
+                            reveal_main();
+                        }
+                        "active_jobs" => {
+                            reveal_main();
+                            let _ = app_handle.emit("tray-action", "active_jobs");
+                        }
+                        "cancel_jobs" => {
+                            let _ = app_handle.emit("tray-action", "cancel");
+                        }
+                        "quit_app" => {
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click { .. } = event {
+                        let app_handle = tray.app_handle();
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let active = window
+                    .app_handle()
+                    .state::<ActiveJobTracker>()
+                    .0
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(0);
+                if active > 0 || has_active_jobs_on_disk() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window.app_handle().emit("tray-action", "minimized_to_tray");
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_studio_paths,
             commands::detect_windows_hardware,
@@ -435,7 +733,17 @@ pub fn run() {
             commands::run_ue5_automation_tests,
             commands::run_blender_script,
             commands::verify_exported_assets,
-            commands::launch_ue5_project
+            commands::launch_ue5_project,
+            commands::scan_asset_vault,
+            commands::download_polyhaven_asset,
+            commands::download_polyhaven_starter_pack,
+            commands::load_job_state,
+            commands::save_job_state,
+            commands::set_active_background_jobs,
+            commands::list_saved_projects,
+            commands::delete_saved_project,
+            commands::open_folder_in_explorer,
+            commands::launch_epic_launcher
         ])
         .run(tauri::generate_context!())
         .expect("error while running GAMEFORGE AI Tauri application");
@@ -533,6 +841,57 @@ mod tests {
         assert!(find_packaged_win64_exe(&tmp, "DemoGame").is_none());
         std::fs::write(&exe_path, b"MZfake-pe-header").unwrap();
         assert_eq!(find_packaged_win64_exe(&tmp, "DemoGame"), Some(exe_path));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_polyhaven_https_allowlist_and_user_agent() {
+        assert_eq!(
+            POLY_HAVEN_USER_AGENT,
+            "GAMEFORGE-AI/1.0 (local UE5 game studio)"
+        );
+        assert!(validate_polyhaven_https_url("https://api.polyhaven.com/files/asphalt_02").is_ok());
+        assert!(validate_polyhaven_https_url("https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/asphalt_02/asphalt_02_diff_2k.png").is_ok());
+        assert!(validate_polyhaven_https_url("http://api.polyhaven.com/assets").is_err());
+        assert!(validate_polyhaven_https_url("https://evil.example.com/payload.hdr").is_err());
+        assert!(validate_polyhaven_https_url("https://user:pass@api.polyhaven.com/assets").is_err());
+        assert!(validate_polyhaven_https_url("https://169.254.169.254/latest").is_err());
+    }
+
+    #[test]
+    fn rejects_vault_traversal_and_persists_job_state() {
+        let tmp = std::env::temp_dir().join(format!("gf_vault_rust_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(ensure_vault_path_safe(&tmp, "../escape.hdr").is_err());
+        assert!(ensure_vault_path_safe(&tmp, "/etc/passwd").is_err());
+        assert!(ensure_vault_path_safe(&tmp, "cache/polyhaven/hdri/test.hdr").is_ok());
+
+        let job_path = tmp.join("job_state.json");
+        let sample = JobStateStore {
+            schema_version: "1.0".to_string(),
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+            jobs: vec![BackgroundJobRecord {
+                job_id: "job_1".to_string(),
+                job_type: "create".to_string(),
+                title: "Test Racing".to_string(),
+                project_slug: Some("test_racing".to_string()),
+                phase: "BUILD".to_string(),
+                prompt: Some("Create Forza racing game".to_string()),
+                prompt_history: None,
+                economy_mode: Some(false),
+                status: "running".to_string(),
+                percent: 45,
+                detail: "Compiling".to_string(),
+                created_at: "2026-12-21T00:00:00Z".to_string(),
+                updated_at: "2026-12-21T00:00:00Z".to_string(),
+                error: None,
+            }],
+        };
+        std::fs::write(&job_path, serde_json::to_string_pretty(&sample).unwrap()).unwrap();
+        let loaded = read_job_state_from_path(&job_path);
+        assert_eq!(loaded.jobs.len(), 1);
+        assert_eq!(loaded.jobs[0].status, "running");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

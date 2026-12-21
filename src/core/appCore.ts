@@ -35,9 +35,16 @@ import {
   loadInstallState,
   saveInstallState,
 } from './installerManager';
+import {
+  detectIncompleteJobs,
+  loadJobState,
+  markInterruptedJobsOnBoot,
+  upsertJobRecord,
+} from './jobStateFs';
 import { LoggingSystem } from './logger';
 import { GamePlanningEngine } from './planningEngine';
 import { ProjectManager } from './projectManager';
+import { applyModificationPromptToProject } from './projectModifier';
 import {
   PromptUnderstandingEngine,
   type PromptClarificationAnswers,
@@ -46,14 +53,17 @@ import type {
   AICallRecord,
   AssetVerificationRecord,
   AutonomousBuildTrace,
+  BackgroundJobRecord,
   ExecutionPhaseKey,
   ExecutionPhaseRecord,
   GameProjectRecord,
+  GeneratedProjectFile,
   HardwareProfile,
   InstallerProgressEvent,
   InstallerStageResult,
   InstallPathsConfig,
   InstallStateRecord,
+  JobStateStore,
   OllamaStatus,
   PipelineStepRecord,
   ProjectGenerationProgressEvent,
@@ -173,6 +183,7 @@ export class ApplicationCore {
   public readonly exportManager = new ExportManager();
 
   private installStatePath: string;
+  private jobStateDir: string;
   private installPaths: InstallPathsConfig = {
     unrealEnginePath:
       process.platform === 'win32'
@@ -207,10 +218,19 @@ export class ApplicationCore {
   constructor(projectsRoot?: string) {
     this.projectManager = new ProjectManager(projectsRoot);
     this.installPaths.projectsDirectory = this.projectManager.getProjectsRoot();
+    this.jobStateDir = path.dirname(this.projectManager.getProjectsRoot());
     this.installStatePath = path.resolve(
-      path.dirname(this.projectManager.getProjectsRoot()),
+      this.jobStateDir,
       'install_state.json',
     );
+    markInterruptedJobsOnBoot(this.jobStateDir);
+  }
+
+  getJobState(): { store: JobStateStore; incompleteJobs: BackgroundJobRecord[] } {
+    return {
+      store: loadJobState(this.jobStateDir),
+      incompleteJobs: detectIncompleteJobs(this.jobStateDir),
+    };
   }
 
   getSavedInstallState(): InstallStateRecord | null {
@@ -820,14 +840,47 @@ export class ApplicationCore {
 
     const controller = new AbortController();
     const runId = `inst_${Date.now()}`;
+    const createdAt = new Date().toISOString();
     this.installerRunController = controller;
     this.activeInstallerRunId = runId;
     this.latestInstallerEvent = null;
     this.latestInstallerResult = null;
 
+    upsertJobRecord(
+      {
+        jobId: runId,
+        type: 'install',
+        title: 'Studio Setup & Asset Vault',
+        phase: 'starting',
+        economyMode,
+        status: 'running',
+        percent: 0,
+        detail: 'Initializing workstation verification & downloads...',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      this.jobStateDir,
+    );
+
     const emitAndBroadcast = (ev: InstallerProgressEvent) => {
       if (this.activeInstallerRunId !== runId) return;
       this.latestInstallerEvent = ev;
+      upsertJobRecord(
+        {
+          jobId: runId,
+          type: 'install',
+          title: 'Studio Setup & Asset Vault',
+          phase: ev.phaseKey,
+          economyMode,
+          status: ev.status,
+          percent: ev.percent,
+          detail: ev.operation,
+          createdAt,
+          updatedAt: ev.timestamp,
+          error: ev.error,
+        },
+        this.jobStateDir,
+      );
       for (const listener of this.installerSubscribers) {
         try {
           listener(ev);
@@ -1694,14 +1747,51 @@ export class ApplicationCore {
 
     const controller = new AbortController();
     const runId = `gen_${Date.now()}`;
+    const createdAt = new Date().toISOString();
     this.projectRunController = controller;
     this.activeProjectRunId = runId;
     this.latestProjectEvent = null;
     this.latestProjectResult = null;
 
+    upsertJobRecord(
+      {
+        jobId: runId,
+        type: 'create',
+        title: params.customProjectName ?? params.prompt.slice(0, 48),
+        phase: 'ANALYZE',
+        prompt: params.prompt,
+        promptHistory: [params.prompt],
+        economyMode: Boolean(params.economyMode),
+        status: 'running',
+        percent: 0,
+        detail: 'Starting autonomous UE5 generation...',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      this.jobStateDir,
+    );
+
     const emitAndBroadcast = (ev: ProjectGenerationProgressEvent) => {
       if (this.activeProjectRunId !== runId) return;
       this.latestProjectEvent = ev;
+      upsertJobRecord(
+        {
+          jobId: runId,
+          type: 'create',
+          title: params.customProjectName ?? params.prompt.slice(0, 48),
+          phase: ev.currentPhase ?? 'ANALYZE',
+          prompt: params.prompt,
+          promptHistory: [params.prompt],
+          economyMode: Boolean(params.economyMode),
+          status: ev.status === 'needs_clarification' ? 'completed' : ev.status,
+          percent: ev.percent,
+          detail: ev.detail,
+          createdAt,
+          updatedAt: ev.timestamp,
+          error: ev.error,
+        },
+        this.jobStateDir,
+      );
       for (const listener of this.projectSubscribers) {
         try {
           listener(ev);
@@ -1721,6 +1811,26 @@ export class ApplicationCore {
         if (this.activeProjectRunId !== runId || controller.signal.aborted) return;
         this.latestProjectResult = res;
         const prev = this.latestProjectEvent;
+        upsertJobRecord(
+          {
+            jobId: runId,
+            type: 'create',
+            title: res.project?.name ?? params.prompt.slice(0, 48),
+            projectSlug: res.project?.slug,
+            phase: prev?.currentPhase ?? 'PACKAGE',
+            prompt: params.prompt,
+            promptHistory: [params.prompt],
+            economyMode: Boolean(params.economyMode),
+            status: 'completed',
+            percent: res.needsClarification ? 10 : 100,
+            detail: res.needsClarification
+              ? res.plannerNote
+              : res.trace?.finalSummary.en ?? 'Completed.',
+            createdAt,
+            updatedAt: new Date().toISOString(),
+          },
+          this.jobStateDir,
+        );
         emitAndBroadcast({
           runId,
           status: res.needsClarification ? 'needs_clarification' : 'completed',
@@ -1747,6 +1857,573 @@ export class ApplicationCore {
       });
 
     return { conflict: false, runId, status: 'running' };
+  }
+
+  /**
+   * Modifies an existing UE5 project from a natural-language prompt:
+   * saves `.gameforge_backups/<timestamp>/` snapshots, updates specs/tuning/C++,
+   * syncs .Build.cs, unloads Ollama before Blender/UBT, re-verifies, and updates artifacts.
+   */
+  async modifyGameProject(params: {
+    projectSlug: string;
+    modificationPrompt: string;
+    economyMode?: boolean;
+    runId?: string;
+    signal?: AbortSignal;
+    onProgress?: (event: ProjectGenerationProgressEvent) => void;
+  }): Promise<ProjectCreationResult> {
+    const runId = params.runId ?? `mod_${Date.now()}`;
+    const startedAt = new Date().toISOString();
+    const steps = create17PipelineSteps();
+    const phases = create10ExecutionPhases();
+    const executionLogs: string[] = [];
+    const aiCalls: AICallRecord[] = [];
+    let currentPhaseKey: ExecutionPhaseKey | null = 'ANALYZE';
+
+    const log = (msg: string) => {
+      executionLogs.push(`[${new Date().toISOString()}] ${msg}`);
+      this.logger.info('ModifyPipeline', msg);
+    };
+
+    const emitProgress = (
+      status: ProjectGenerationProgressEvent['status'],
+      percent: number,
+      detail: string,
+      error?: string,
+    ) => {
+      params.onProgress?.({
+        runId,
+        status,
+        currentPhase: currentPhaseKey,
+        percent: Math.min(100, Math.max(0, Math.round(percent))),
+        detail,
+        steps: steps.map((s) => ({ ...s })),
+        phases: phases.map((p) => ({ ...p })),
+        logs: [...executionLogs],
+        aiCalls: [...aiCalls],
+        error,
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    const updatePhase = (
+      key: ExecutionPhaseKey,
+      status: ExecutionPhaseRecord['status'],
+      detail: string,
+    ) => {
+      currentPhaseKey = key;
+      const idx = phases.findIndex((p) => p.key === key);
+      if (idx >= 0) {
+        const now = new Date().toISOString();
+        phases[idx] = {
+          ...phases[idx],
+          status,
+          detail,
+          startedAt: phases[idx].startedAt ?? now,
+          finishedAt: status === 'running' ? undefined : now,
+        };
+      }
+      const completedCount = phases.filter((p) => p.status !== 'pending' && p.status !== 'running').length;
+      emitProgress('running', (completedCount / phases.length) * 95, detail);
+    };
+
+    try {
+      assertNotAborted(params.signal);
+      const found = this.projectManager.getProject(params.projectSlug);
+      if (!found) {
+        throw new Error(`Project "${params.projectSlug}" not found on disk.`);
+      }
+
+      updatePhase('ANALYZE', 'running', `Loading ${found.record.name} & backing up existing files...`);
+      const loadablePaths = found.files
+        .map((f) => f.relativePath)
+        .filter(
+          (rel) =>
+            !rel.startsWith('backups/') &&
+            !rel.startsWith('.gameforge_backups/') &&
+            !rel.startsWith('Exports/') &&
+            !rel.startsWith('Packaged/') &&
+            !rel.endsWith('.fbx') &&
+            !rel.endsWith('.png') &&
+            !rel.endsWith('.hdr') &&
+            !rel.endsWith('.zip') &&
+            rel !== 'SHA256SUMS.txt' &&
+            rel !== 'pipeline_state.json' &&
+            rel !== 'acceptance_report.json' &&
+            rel !== 'project.meta.json' &&
+            rel !== 'game_specification.json' &&
+            rel !== 'execution_plan.json',
+        );
+
+      const snapshot = this.projectManager.saveModificationSnapshot(
+        found.record.slug,
+        ['game_specification.json', ...loadablePaths],
+      );
+      log(`Pre-modification backup saved to .gameforge_backups/${snapshot.timestamp} (${snapshot.backedUpFiles.length} file(s))`);
+
+      const existingFiles: GeneratedProjectFile[] = loadablePaths.map((rel) => {
+        let category: GeneratedProjectFile['category'] = 'spec';
+        if (rel.endsWith('.uproject')) category = 'uproject';
+        else if (rel.endsWith('.ini') || rel.startsWith('Config/')) category = 'config';
+        else if (rel.endsWith('.Build.cs') || rel.endsWith('.Target.cs')) category = 'build_cs';
+        else if (rel.includes('/Tests/')) category = 'test';
+        else if (rel.endsWith('.h')) category = 'cpp_header';
+        else if (rel.endsWith('.cpp')) category = 'cpp_source';
+        else if (rel.startsWith('Assets/BlenderScripts/')) category = 'blender_py';
+        else if (rel.startsWith('Content/Python/')) category = 'ue_python';
+        return {
+          relativePath: rel,
+          content: this.projectManager.readProjectFile(found.record.slug, rel),
+          category,
+        };
+      });
+
+      const hw = await raceWithAbort(
+        this.hardwareDetector.detect(this.projectManager.getProjectsRoot(), params.signal),
+        params.signal,
+      );
+      const scheduler = new MemoryAwareScheduler(hw, {
+        getFreeRamGb: () => Number((os.freemem() / 1024 ** 3).toFixed(1)),
+      });
+      const modelPair = selectOptimalModelsForHardware(hw, Boolean(params.economyMode));
+      const toolchain = await raceWithAbort(
+        this.buildManager.detectToolchain(
+          this.installPaths.unrealEnginePath,
+          this.installPaths.blenderPath,
+          params.signal,
+        ),
+        params.signal,
+      );
+
+      updatePhase('ANALYZE', 'completed', `Snapshot saved · Modifying ${found.record.name}`);
+      updatePhase('PLAN', 'completed', `Preserving ${found.record.specification.requiredSubsystems.length} existing systems`);
+
+      updatePhase('GAMEPLAY', 'running', 'Applying AI & parameter modifications...');
+      const modOutcome = await raceWithAbort(
+        applyModificationPromptToProject({
+          specification: found.record.specification,
+          files: existingFiles,
+          modificationPrompt: params.modificationPrompt,
+          modelManager: this.modelManager,
+          coderModelTag: modelPair.coder.ollamaTag,
+          enforceSequentialSwap: modelPair.enforceSequentialSwap,
+          signal: params.signal,
+        }),
+        params.signal,
+      );
+      aiCalls.push(...modOutcome.aiCalls);
+      log(`Modified project (${modOutcome.summary}); changed: ${modOutcome.changedFiles.join(', ') || 'spec metadata'}`);
+
+      let allFiles = modOutcome.files;
+      const spec = modOutcome.specification;
+      const plan = found.record.plan;
+      const parity = this.promptEngine.evaluateRequirementParity(spec);
+
+      updatePhase('PROJECT', 'completed', `Updated ${modOutcome.changedFiles.length} file(s) · ${modOutcome.summary}`);
+      updatePhase('GAMEPLAY', 'completed', `Synced .Build.cs across ${spec.requiredSubsystems.length} subsystems`);
+
+      let qaReport = this.autoQA.runVerification(spec, allFiles, {
+        unrealEngineDetected: toolchain.unrealEngineFound,
+        compileCheckExecuted: false,
+      });
+      let repairAttempted = false;
+      let repairResolved = false;
+      let backups: Array<{ backupId: string; filePath: string; content: string }> = [];
+
+      if (!qaReport.overallPassed) {
+        repairAttempted = true;
+        const repaired = await raceWithAbort(
+          this.errorRepair.repairProjectWithAI(spec, allFiles, qaReport, {
+            modelManager: this.modelManager,
+            coderModelTag: modelPair.coder.ollamaTag,
+            enforceSequentialSwap: modelPair.enforceSequentialSwap,
+            ueVersion: toolchain.unrealVersion,
+            signal: params.signal,
+          }),
+          params.signal,
+        );
+        allFiles = syncBuildCsDependencies(repaired.files);
+        qaReport = repaired.report;
+        backups = repaired.backups;
+        aiCalls.push(...repaired.aiCalls);
+        repairResolved = qaReport.overallPassed;
+        updatePhase('REPAIR', qaReport.overallPassed ? 'completed' : 'failed', `AUTO FIX ran ${repaired.attempts.length} patch(es)`);
+      } else {
+        updatePhase('REPAIR', 'skipped', 'Zero structural defects after modification');
+      }
+
+      let record = this.projectManager.saveGeneratedProject(
+        spec,
+        plan,
+        allFiles,
+        qaReport,
+        executionLogs.join('\n'),
+        backups,
+      );
+
+      // Re-run Blender if installed and any asset scripts present
+      let blenderExecuted = false;
+      let blenderSucceeded = false;
+      let exportedAssets: AssetVerificationRecord[] = [];
+      const blenderScripts = allFiles.filter((f) => f.category === 'blender_py');
+      const exportsDir = path.join(record.rootPath, 'Assets', 'Exports');
+      if (toolchain.blenderFound && toolchain.blenderPath && blenderScripts.length > 0) {
+        await this.modelManager.unloadAllModels(undefined, params.signal);
+        blenderExecuted = true;
+        let okAll = true;
+        for (const bScript of blenderScripts) {
+          assertNotAborted(params.signal);
+          const res = await this.buildManager.runBlenderScript(
+            toolchain.blenderPath,
+            path.join(record.rootPath, bScript.relativePath),
+            exportsDir,
+            params.signal,
+          );
+          if (!res.success) okAll = false;
+        }
+        exportedAssets = this.buildManager.verifyExportedAssets(record.rootPath, 'Assets/Exports');
+        blenderSucceeded = okAll && exportedAssets.some((a) => a.nonEmpty);
+        updatePhase('ASSETS', blenderSucceeded ? 'completed' : 'failed', `Blender re-exported ${exportedAssets.filter((a) => a.nonEmpty).length} asset(s)`);
+      } else {
+        updatePhase('ASSETS', 'warning', 'Blender not installed — scripts updated locally');
+      }
+
+      // Unload resident Ollama models before UBT compile
+      await scheduler.prepareForUnrealBuild(this.modelManager, undefined, params.signal);
+
+      let ubtExecuted = false;
+      let compileSucceeded = false;
+      let rebuildExecuted = false;
+      let rebuildSucceeded = false;
+      const uprojectPath = path.join(record.rootPath, `${spec.projectName}.uproject`);
+      if (toolchain.unrealEngineFound) {
+        ubtExecuted = true;
+        updatePhase('BUILD', 'running', `Recompiling ${spec.projectName}Editor via UnrealBuildTool...`);
+        let buildRes = await this.buildManager.runUnrealBuild(
+          uprojectPath,
+          spec.projectName,
+          toolchain,
+          params.signal,
+        );
+        compileSucceeded = buildRes.success;
+        let round = 0;
+        while (!buildRes.success && round < 3) {
+          round += 1;
+          repairAttempted = true;
+          const repairedUbt = await raceWithAbort(
+            this.errorRepair.repairProjectWithAI(spec, allFiles, qaReport, {
+              modelManager: this.modelManager,
+              coderModelTag: modelPair.coder.ollamaTag,
+              enforceSequentialSwap: modelPair.enforceSequentialSwap,
+              ueVersion: toolchain.unrealVersion,
+              buildOutputExcerpt: buildRes.output,
+              signal: params.signal,
+            }),
+            params.signal,
+          );
+          allFiles = syncBuildCsDependencies(repairedUbt.files);
+          qaReport = repairedUbt.report;
+          aiCalls.push(...repairedUbt.aiCalls);
+          if (!repairedUbt.attempts.some((a) => a.resolved)) break;
+          record = this.projectManager.saveGeneratedProject(spec, plan, allFiles, qaReport, executionLogs.join('\n'), backups);
+          await scheduler.prepareForUnrealBuild(this.modelManager, undefined, params.signal);
+          buildRes = await this.buildManager.runUnrealBuild(uprojectPath, spec.projectName, toolchain, params.signal);
+          rebuildExecuted = true;
+          rebuildSucceeded = buildRes.success;
+          compileSucceeded = buildRes.success;
+          if (buildRes.success) repairResolved = true;
+        }
+        updatePhase('BUILD', compileSucceeded ? 'completed' : 'failed', compileSucceeded ? 'UBT recompile succeeded' : 'UBT recompile failed');
+      } else {
+        updatePhase('BUILD', 'warning', 'Unreal Engine 5 not installed on this host (BLOCKED)');
+      }
+
+      let ueImportExecuted = false;
+      let ueImportSucceeded = false;
+      let ueLevelExecuted = false;
+      let ueLevelSucceeded = false;
+      if (toolchain.unrealEngineFound && toolchain.unrealEditorCmdPath && toolchain.hasPythonPlugin && compileSucceeded) {
+        const importScript = path.join(record.rootPath, 'Content', 'Python', 'import_blender_assets.py');
+        const worldScript = path.join(record.rootPath, 'Content', 'Python', 'setup_world.py');
+        const verifyScript = path.join(record.rootPath, 'Content', 'Python', 'verify_level.py');
+        const impRes = await this.buildManager.runUe5PythonScript(uprojectPath, importScript, toolchain, params.signal);
+        ueImportExecuted = impRes.executed;
+        ueImportSucceeded = impRes.success;
+        const lvlRes = await this.buildManager.runUe5PythonScript(uprojectPath, worldScript, toolchain, params.signal);
+        const verRes = await this.buildManager.runUe5PythonScript(uprojectPath, verifyScript, toolchain, params.signal);
+        ueLevelExecuted = lvlRes.executed;
+        ueLevelSucceeded = lvlRes.success && verRes.success;
+        updatePhase('IMPORT', ueImportSucceeded && ueLevelSucceeded ? 'completed' : 'failed', `Import=${ueImportSucceeded ? 'OK' : 'FAIL'}, MainWorld=${ueLevelSucceeded ? 'OK' : 'FAIL'}`);
+      } else {
+        updatePhase('IMPORT', 'warning', 'Awaiting compiled UE5 binary & PythonScriptPlugin for level refresh');
+      }
+
+      let ueTestsExecuted = false;
+      let ueTestsSucceeded = false;
+      if (compileSucceeded && toolchain.unrealEditorCmdPath) {
+        const testRes = await this.buildManager.runUe5AutomationTests(uprojectPath, spec.projectName, toolchain, params.signal);
+        ueTestsExecuted = testRes.executed;
+        ueTestsSucceeded = testRes.success;
+      }
+
+      const ollamaStatus = await raceWithAbort(this.modelManager.checkStatus(params.signal), params.signal);
+      const acceptanceReport = buildAcceptanceTestReport({
+        spec,
+        files: allFiles,
+        parity,
+        qaReport,
+        osPlatform: hw.osPlatform,
+        ollamaRunning: ollamaStatus.running,
+        blenderDetected: toolchain.blenderFound,
+        blenderExecuted,
+        blenderSucceeded,
+        exportedAssets,
+        unrealEngineDetected: toolchain.unrealEngineFound,
+        unrealVersion: toolchain.unrealVersion,
+        ueImportExecuted,
+        ueImportSucceeded,
+        ueLevelScriptExecuted: ueLevelExecuted,
+        ueLevelScriptSucceeded: ueLevelSucceeded,
+        ubtExecuted,
+        ubtSucceeded: compileSucceeded,
+        ueTestsExecuted,
+        ueTestsSucceeded,
+        repairAttempted,
+        repairResolved,
+        rebuildExecuted,
+        rebuildSucceeded,
+        packageRequested: false,
+        packageExecuted: false,
+        packageSucceeded: false,
+        packagedOutputVerified: false,
+      });
+
+      updatePhase('TEST', acceptanceReport.summary.failed > 0 ? 'failed' : qaReport.overallPassed ? 'completed' : 'warning', `${acceptanceReport.summary.passed} PASS · ${acceptanceReport.summary.blocked} BLOCKED`);
+      updatePhase('PACKAGE', compileSucceeded ? 'completed' : 'warning', 'Updated files, checksums, and backup snapshot saved');
+
+      record = this.projectManager.saveGeneratedProject(spec, plan, allFiles, qaReport, executionLogs.join('\n'), backups);
+      const generatedFilePaths = allFiles.map((f) => f.relativePath);
+      const rawChecksums = this.exportManager.generateProjectChecksums(record.rootPath, generatedFilePaths);
+      const checksums = rawChecksums.map((entry) => {
+        const abs = path.join(record.rootPath, entry.file);
+        return { ...entry, bytes: fs.existsSync(abs) ? fs.statSync(abs).size : 0 };
+      });
+      fs.writeFileSync(
+        path.join(record.rootPath, 'SHA256SUMS.txt'),
+        `${checksums.map((c) => `${c.sha256}  ${c.file}`).join('\n')}\n`,
+        'utf8',
+      );
+
+      const readyForWin64Play = evaluateReadyForWin64Play({
+        compileSucceeded,
+        qaPassed: qaReport.overallPassed,
+        ueImportSucceeded,
+        ueLevelSucceeded,
+        ueTestsSucceeded,
+        exportedAssets,
+        acceptanceReport,
+      });
+
+      const trace: AutonomousBuildTrace = {
+        projectSlug: spec.projectSlug,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        steps,
+        phases,
+        requirementParity: parity,
+        readyForWin64Play,
+        qualityTier: readyForWin64Play && blenderSucceeded ? 'Production-oriented build' : compileSucceeded && ueLevelSucceeded ? 'Playable prototype' : 'Prototype',
+        aiGenerationStatus: aiCalls.some((c) => c.status === 'SUCCESS') ? 'SUCCESS' : aiCalls.some((c) => c.status === 'AI_GENERATION_BLOCKED') ? 'AI_GENERATION_BLOCKED' : 'PARTIAL',
+        aiCalls,
+        generatedFilePaths,
+        checksums,
+        createdAssets: exportedAssets,
+        executionLogs,
+        acceptanceReport,
+        weatherPreset: detectWeatherPresetSafely(allFiles),
+        polyHavenAttributed: true,
+        finalSummary: {
+          ar: `تم تعديل المشروع (${modOutcome.summary}) وحفظ نسخة احتياطية قبل التعديل.`,
+          en: `Project updated (${modOutcome.summary}) with pre-edit backup in .gameforge_backups/.`,
+        },
+      };
+
+      fs.writeFileSync(path.join(record.rootPath, 'pipeline_state.json'), JSON.stringify(trace, null, 2), 'utf8');
+      fs.writeFileSync(path.join(record.rootPath, 'acceptance_report.json'), JSON.stringify(acceptanceReport, null, 2), 'utf8');
+      emitProgress('running', 100, trace.finalSummary.en);
+
+      return {
+        needsClarification: false,
+        project: record,
+        trace,
+        plannerNote: modOutcome.summary,
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      emitProgress(
+        isAbort ? 'cancelled' : 'failed',
+        0,
+        isAbort ? 'Project modification cancelled by user.' : 'Project modification failed.',
+        err instanceof Error ? err.message : String(err),
+      );
+      throw err;
+    }
+  }
+
+  startProjectModifyTask(params: {
+    projectSlug: string;
+    modificationPrompt: string;
+    economyMode?: boolean;
+  }): {
+    conflict: boolean;
+    runId: string;
+    status: 'running';
+    message?: string;
+  } {
+    if (this.projectRunController && this.activeProjectRunId) {
+      return {
+        conflict: true,
+        runId: this.activeProjectRunId,
+        status: 'running',
+        message: 'A game pipeline run is already in progress.',
+      };
+    }
+
+    const controller = new AbortController();
+    const runId = `mod_${Date.now()}`;
+    const createdAt = new Date().toISOString();
+    this.projectRunController = controller;
+    this.activeProjectRunId = runId;
+    this.latestProjectEvent = null;
+    this.latestProjectResult = null;
+
+    upsertJobRecord(
+      {
+        jobId: runId,
+        type: 'modify',
+        title: `Modify ${params.projectSlug}`,
+        projectSlug: params.projectSlug,
+        phase: 'ANALYZE',
+        prompt: params.modificationPrompt,
+        economyMode: Boolean(params.economyMode),
+        status: 'running',
+        percent: 0,
+        detail: 'Applying modifications...',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      this.jobStateDir,
+    );
+
+    const emitAndBroadcast = (ev: ProjectGenerationProgressEvent) => {
+      if (this.activeProjectRunId !== runId) return;
+      this.latestProjectEvent = ev;
+      upsertJobRecord(
+        {
+          jobId: runId,
+          type: 'modify',
+          title: `Modify ${params.projectSlug}`,
+          projectSlug: params.projectSlug,
+          phase: ev.currentPhase ?? 'ANALYZE',
+          prompt: params.modificationPrompt,
+          economyMode: Boolean(params.economyMode),
+          status: ev.status === 'needs_clarification' ? 'completed' : ev.status,
+          percent: ev.percent,
+          detail: ev.detail,
+          createdAt,
+          updatedAt: ev.timestamp,
+          error: ev.error,
+        },
+        this.jobStateDir,
+      );
+      for (const listener of this.projectSubscribers) {
+        try {
+          listener(ev);
+        } catch {
+          // Ignore broken subscriber stream
+        }
+      }
+    };
+
+    void this.modifyGameProject({
+      ...params,
+      runId,
+      signal: controller.signal,
+      onProgress: emitAndBroadcast,
+    })
+      .then((res) => {
+        if (this.activeProjectRunId !== runId || controller.signal.aborted) return;
+        this.latestProjectResult = res;
+        const prev = this.latestProjectEvent;
+        emitAndBroadcast({
+          runId,
+          status: 'completed',
+          currentPhase: prev?.currentPhase ?? 'PACKAGE',
+          percent: 100,
+          detail: res.trace?.finalSummary.en ?? 'Modification completed.',
+          steps: res.trace?.steps ?? prev?.steps ?? [],
+          phases: res.trace?.phases ?? prev?.phases ?? [],
+          logs: res.trace?.executionLogs ?? prev?.logs ?? [],
+          aiCalls: res.trace?.aiCalls ?? prev?.aiCalls ?? [],
+          timestamp: new Date().toISOString(),
+        });
+      })
+      .catch(() => {
+        // Error/cancellation event already broadcast inside modifyGameProject
+      })
+      .finally(() => {
+        if (this.activeProjectRunId === runId) {
+          this.projectRunController = null;
+          this.activeProjectRunId = null;
+        }
+      });
+
+    return { conflict: false, runId, status: 'running' };
+  }
+
+  resumeIncompleteJob(jobId: string): {
+    started: boolean;
+    runId?: string;
+    message: string;
+  } {
+    const store = loadJobState(this.jobStateDir);
+    const job = store.jobs.find((j) => j.jobId === jobId);
+    if (!job) {
+      return { started: false, message: 'Job ID not found.' };
+    }
+    if (job.type === 'install') {
+      const res = this.startInstallerTask(Boolean(job.economyMode));
+      return {
+        started: !res.conflict,
+        runId: res.runId,
+        message: res.conflict ? 'Installer already running.' : 'Resumed workstation setup.',
+      };
+    }
+    if (job.type === 'modify' && job.projectSlug && job.prompt) {
+      const res = this.startProjectModifyTask({
+        projectSlug: job.projectSlug,
+        modificationPrompt: job.prompt,
+        economyMode: Boolean(job.economyMode),
+      });
+      return {
+        started: !res.conflict,
+        runId: res.runId,
+        message: res.conflict ? 'Pipeline already running.' : `Resumed modification for ${job.projectSlug}.`,
+      };
+    }
+    if (job.prompt) {
+      const res = this.startProjectGenerationTask({
+        prompt: job.prompt,
+        economyMode: Boolean(job.economyMode),
+        skipIfConflicts: true,
+      });
+      return {
+        started: !res.conflict,
+        runId: res.runId,
+        message: res.conflict ? 'Pipeline already running.' : 'Resumed game creation.',
+      };
+    }
+    return { started: false, message: 'Job missing prompt/parameters to resume.' };
   }
 
   cancelProjectGenerationTask(): { cancelled: boolean; runId: string | null } {
@@ -1777,5 +2454,16 @@ export class ApplicationCore {
     return () => {
       this.projectSubscribers.delete(listener);
     };
+  }
+}
+
+function detectWeatherPresetSafely(files: GeneratedProjectFile[]): string | undefined {
+  const sceneFile = files.find((f) => f.relativePath === 'Config/SceneDirectorSpec.json');
+  if (!sceneFile) return undefined;
+  try {
+    const parsed = JSON.parse(sceneFile.content) as { weatherPreset?: string };
+    return parsed.weatherPreset;
+  } catch {
+    return undefined;
   }
 }

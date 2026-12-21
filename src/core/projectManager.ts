@@ -195,4 +195,46 @@ export class ProjectManager {
     fs.writeFileSync(metaPath, JSON.stringify(record, null, 2), 'utf8');
     return record;
   }
+
+  saveModificationSnapshot(
+    slug: string,
+    relativePaths?: string[],
+  ): { timestamp: string; backupDir: string; backedUpFiles: string[] } {
+    const projectDir = this.getProjectDir(slug);
+    if (!fs.existsSync(projectDir)) {
+      throw new Error(`Project directory not found for snapshot: ${slug}`);
+    }
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupDir = resolveInsideBase(projectDir, path.join('.gameforge_backups', timestamp));
+    fs.mkdirSync(backupDir, { recursive: true });
+
+    const targets = relativePaths && relativePaths.length > 0
+      ? relativePaths
+      : ['game_specification.json', 'Config/VehicleTuning.json', 'Config/TrackSpec.json', 'Config/SceneDirectorSpec.json'];
+
+    const backedUpFiles: string[] = [];
+    for (const rel of targets) {
+      try {
+        const src = resolveInsideBase(projectDir, rel);
+        if (fs.existsSync(src) && fs.statSync(src).isFile()) {
+          const dst = resolveInsideBase(backupDir, rel);
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.copyFileSync(src, dst);
+          backedUpFiles.push(rel);
+        }
+      } catch {
+        // Ignore unsafe or missing relative paths cleanly
+      }
+    }
+    return { timestamp, backupDir, backedUpFiles };
+  }
+
+  deleteProject(slug: string): boolean {
+    const projectDir = this.getProjectDir(slug);
+    if (!fs.existsSync(projectDir)) {
+      return false;
+    }
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    return true;
+  }
 }

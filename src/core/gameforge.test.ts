@@ -49,12 +49,20 @@ import {
   loadInstallState,
   saveInstallState,
 } from './installerManager';
+import {
+  detectIncompleteJobs,
+  loadJobState,
+  markInterruptedJobsOnBoot,
+  saveJobState,
+  upsertJobRecord,
+} from './jobStateFs';
 import { GamePlanningEngine } from './planningEngine';
 import { ProjectManager, resolveInsideBase } from './projectManager';
 import { PromptUnderstandingEngine } from './promptEngine';
 import { evaluateSystemReadiness } from './readiness';
 import { isTrustedOrigin } from './security';
 import type { HardwareProfile } from './types';
+import { INSTALLER_UI_COPY, STUDIO_UI_COPY } from './uiCopy';
 import { resolveUeVersionSettings, UnrealProjectGenerator } from './unrealGenerator';
 
 const ARABIC_OPEN_WORLD_PROMPT =
@@ -1611,6 +1619,131 @@ test('Workstation tier selects Qwen2.5-Coder 32B, AIModelManager.pullModel strea
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('jobStateFs persists job_state.json atomically, marks interrupted jobs on reboot, and detects incomplete jobs', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-jobstate-'));
+  try {
+    const empty = loadJobState(tempRoot);
+    assert.equal(empty.jobs.length, 0);
+
+    upsertJobRecord(
+      {
+        jobId: 'job_running_1',
+        type: 'create',
+        title: 'Forza Racing Build',
+        prompt: 'Create a 3D racing game',
+        phase: 'ASSETS',
+        status: 'running',
+        percent: 45,
+        detail: 'Running Blender',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      tempRoot,
+    );
+
+    upsertJobRecord(
+      {
+        jobId: 'job_done_1',
+        type: 'install',
+        title: 'Studio Setup',
+        phase: 'readiness_check',
+        status: 'completed',
+        percent: 100,
+        detail: 'Verified',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      tempRoot,
+    );
+
+    assert.equal(fs.existsSync(path.join(tempRoot, 'job_state.json')), true);
+    const booted = markInterruptedJobsOnBoot(tempRoot);
+    const interrupted = booted.jobs.find((j) => j.jobId === 'job_running_1');
+    const completed = booted.jobs.find((j) => j.jobId === 'job_done_1');
+    assert.equal(interrupted?.status, 'interrupted');
+    assert.equal(completed?.status, 'completed');
+
+    const incomplete = detectIncompleteJobs(tempRoot);
+    assert.equal(incomplete.length, 1);
+    assert.equal(incomplete[0].jobId, 'job_running_1');
+
+    // Verify clean saveJobState overwrite
+    saveJobState({ ...booted, jobs: [] }, tempRoot);
+    assert.equal(loadJobState(tempRoot).jobs.length, 0);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('ApplicationCore.modifyGameProject saves .gameforge_backups snapshot, updates VehicleTuning/TrackSpec/Weather, and deleteProject removes cleanly', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-modify-'));
+  try {
+    const core = new ApplicationCore(path.join(tempRoot, 'projects'));
+    core.updateInstallPaths({ ollamaEndpoint: 'http://127.0.0.1:59999' });
+
+    const created = await core.createAndVerifyGameProject({
+      prompt: 'Create a realistic 3D Forza-style racing game with a controllable vehicle, race track, and checkpoints.',
+      skipIfConflicts: true,
+    });
+    assert.ok(created.project);
+    const slug = created.project.slug;
+
+    const beforeTuning = JSON.parse(
+      core.projectManager.readProjectFile(slug, 'Config/VehicleTuning.json'),
+    ) as { maxTorqueNm: number; clearCoatPaintColor?: number[] };
+
+    const modified = await core.modifyGameProject({
+      projectSlug: slug,
+      modificationPrompt: 'Make the car faster and red, switch to night neon city weather, and set 4 laps.',
+    });
+    assert.ok(modified.project && modified.trace);
+
+    const backupRoot = path.join(modified.project.rootPath, '.gameforge_backups');
+    assert.equal(fs.existsSync(backupRoot), true);
+    const backupDirs = fs.readdirSync(backupRoot);
+    assert.ok(backupDirs.length >= 1, 'Expected at least 1 timestamped backup snapshot');
+
+    const afterTuning = JSON.parse(
+      core.projectManager.readProjectFile(slug, 'Config/VehicleTuning.json'),
+    ) as { maxTorqueNm: number; clearCoatPaintColor?: number[] };
+    assert.ok(afterTuning.maxTorqueNm > beforeTuning.maxTorqueNm, 'Expected torque boost for "faster"');
+    assert.deepEqual(afterTuning.clearCoatPaintColor, [0.82, 0.06, 0.08]);
+
+    const afterTrack = JSON.parse(
+      core.projectManager.readProjectFile(slug, 'Config/TrackSpec.json'),
+    ) as { totalLaps: number };
+    assert.equal(afterTrack.totalLaps, 4);
+
+    const afterScene = JSON.parse(
+      core.projectManager.readProjectFile(slug, 'Config/SceneDirectorSpec.json'),
+    ) as { weatherPreset: string };
+    assert.equal(afterScene.weatherPreset, 'NightCity');
+
+    assert.equal(core.projectManager.deleteProject(slug), true);
+    assert.equal(core.projectManager.getProject(slug), null);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Multilingual UI copy supports AR (RTL), EN (LTR), FR (LTR), Poly Haven CC0 attribution, and zero API key prompts', () => {
+  assert.equal(INSTALLER_UI_COPY.ar.dir, 'rtl');
+  assert.equal(INSTALLER_UI_COPY.en.dir, 'ltr');
+  assert.equal(INSTALLER_UI_COPY.fr.dir, 'ltr');
+
+  assert.equal(STUDIO_UI_COPY.ar.dir, 'rtl');
+  assert.equal(STUDIO_UI_COPY.en.dir, 'ltr');
+  assert.equal(STUDIO_UI_COPY.fr.dir, 'ltr');
+
+  for (const lang of ['ar', 'en', 'fr'] as const) {
+    assert.equal(INSTALLER_UI_COPY[lang].polyHavenCredit, 'Powered by Poly Haven (CC0)');
+    assert.equal(STUDIO_UI_COPY[lang].polyHavenCredit, 'Powered by Poly Haven (CC0)');
+    const joined = `${JSON.stringify(INSTALLER_UI_COPY[lang])} ${JSON.stringify(STUDIO_UI_COPY[lang])}`.toLowerCase();
+    assert.ok(!joined.includes('api key'), 'Must not prompt user for Poly Haven API keys');
+  }
+});
+
 
 
 
