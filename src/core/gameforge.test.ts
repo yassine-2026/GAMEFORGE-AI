@@ -10,11 +10,26 @@ import {
   AIModelManager,
   matchOllamaModel,
   MemoryAwareScheduler,
+  probeOptInLocal3DGenerator,
+  resolveOptInCloudProvider,
   selectOptimalModelsForHardware,
   VERIFIED_OPEN_SOURCE_MODELS,
 } from './aiModelManager';
 import { ApplicationCore } from './appCore';
+import {
+  POLY_HAVEN_ATTRIBUTION,
+  POLY_HAVEN_USER_AGENT,
+  PolyHavenClient,
+  selectSceneDirectionForSpec,
+  validatePolyHavenUrl,
+} from './assetLibrary';
 import { AssetPipeline, validateBlenderPythonScript } from './assetPipeline';
+import {
+  cacheStarterPolyHavenPack,
+  ensureAssetVaultStructure,
+  resolveVaultSafePath,
+  scanAssetVault,
+} from './assetVaultFs';
 import { AutoQAEngine } from './autoQAEngine';
 import { BuildManager } from './buildManager';
 import {
@@ -1370,6 +1385,230 @@ test('Blender asset scripts generate grounded pivots, packed PBR ORM PNGs, LODs,
     assert.ok((astRes.error ?? '').includes('SyntaxError'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DefaultGame.ini generates unique 32-char uppercase hex ProjectIDs and Economy Mode sets r.AllowStaticLighting=True', () => {
+  const spec = new PromptUnderstandingEngine().extractDeterministicSpecification(
+    'Create a 3D Forza-style city racing game.',
+  );
+  const gen = new UnrealProjectGenerator();
+  const filesA = gen.generateBaseProject(spec, '5.4', { economyMode: false, vramGb: 12 });
+  const filesB = gen.generateBaseProject(spec, '5.4', { economyMode: true, vramGb: 4 });
+
+  const gameIniA = filesA.find((f) => f.relativePath === 'Config/DefaultGame.ini')?.content ?? '';
+  const gameIniB = filesB.find((f) => f.relativePath === 'Config/DefaultGame.ini')?.content ?? '';
+  const idMatchA = gameIniA.match(/^ProjectID=([0-9A-F]{32})$/m);
+  const idMatchB = gameIniB.match(/^ProjectID=([0-9A-F]{32})$/m);
+  assert.ok(idMatchA, 'Expected valid 32-char uppercase hex ProjectID in DefaultGame.ini');
+  assert.ok(idMatchB, 'Expected valid 32-char uppercase hex ProjectID in DefaultGame.ini');
+  assert.notEqual(idMatchA[1], idMatchB[1]);
+
+  const engStd = filesA.find((f) => f.relativePath === 'Config/DefaultEngine.ini')?.content ?? '';
+  const engEcon = filesB.find((f) => f.relativePath === 'Config/DefaultEngine.ini')?.content ?? '';
+  assert.ok(engStd.includes('r.AllowStaticLighting=False'));
+  assert.ok(engEcon.includes('r.AllowStaticLighting=True'));
+});
+
+test('Poly Haven client enforces HTTPS allowlist and explicit User-Agent while Asset Vault guards traversal & symlinks', async () => {
+  assert.equal(validatePolyHavenUrl('https://api.polyhaven.com/assets?t=textures').hostname, 'api.polyhaven.com');
+  assert.equal(validatePolyHavenUrl('https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/test_2k.hdr').hostname, 'dl.polyhaven.org');
+  assert.throws(() => validatePolyHavenUrl('http://api.polyhaven.com/assets'));
+  assert.throws(() => validatePolyHavenUrl('https://169.254.169.254/latest/meta-data/'));
+  assert.throws(() => validatePolyHavenUrl('https://user:pass@api.polyhaven.com/assets'));
+  assert.throws(() => validatePolyHavenUrl('https://evil.example.com/file.hdr'));
+
+  assert.equal(POLY_HAVEN_USER_AGENT, 'GAMEFORGE-AI/1.0 (local UE5 game studio)');
+  assert.equal(POLY_HAVEN_ATTRIBUTION, 'Powered by Poly Haven');
+
+  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-vault-'));
+  try {
+    const { vaultRoot, subdirs } = ensureAssetVaultStructure(tmpVault);
+    assert.equal(subdirs.length, 8);
+
+    // Path traversal & null byte guards
+    assert.throws(() => resolveVaultSafePath(vaultRoot, '../escape.fbx'));
+    assert.throws(() => resolveVaultSafePath(vaultRoot, '/etc/passwd'));
+    assert.throws(() => resolveVaultSafePath(vaultRoot, 'textures/foo\0bar.png'));
+
+    // Symlink rejection
+    const outsideTarget = path.join(os.tmpdir(), `gf-outside-${Date.now()}.txt`);
+    fs.writeFileSync(outsideTarget, 'outside', 'utf8');
+    const linkPath = path.join(vaultRoot, 'props', 'evil_link.fbx');
+    try {
+      fs.symlinkSync(outsideTarget, linkPath);
+      assert.throws(() => resolveVaultSafePath(vaultRoot, 'props/evil_link.fbx'));
+    } finally {
+      if (fs.existsSync(linkPath)) fs.unlinkSync(linkPath);
+      if (fs.existsSync(outsideTarget)) fs.unlinkSync(outsideTarget);
+    }
+
+    // Populate mock Poly Haven textures & HDRI + scanAssetVault SHA-256 + PBR pairing
+    fs.writeFileSync(path.join(vaultRoot, 'textures', 'asphalt_01_Albedo.png'), Buffer.from('PNG_ALBEDO'));
+    fs.writeFileSync(path.join(vaultRoot, 'textures', 'asphalt_01_Normal.png'), Buffer.from('PNG_NORMAL'));
+    fs.writeFileSync(path.join(vaultRoot, 'textures', 'asphalt_01_ORM.png'), Buffer.from('PNG_ORM'));
+    fs.writeFileSync(path.join(vaultRoot, 'hdri', 'kloofendal_2k.hdr'), Buffer.from('#?RADIANCE\n'));
+    fs.writeFileSync(path.join(vaultRoot, 'vehicles', 'SM_Supercar.fbx'), Buffer.from('Kaydara FBX binary'));
+
+    const manifest = scanAssetVault(vaultRoot);
+    assert.equal(manifest.entries.length, 5);
+    assert.equal(manifest.entries.every((e) => e.sha256.length === 64), true);
+    assert.ok(manifest.pbrSets.some((s) => s.setName === 'asphalt_01' && s.albedoPath && s.normalPath && s.ormPath));
+    assert.ok(fs.existsSync(path.join(vaultRoot, 'vault_manifest.json')));
+
+    const spec = new PromptUnderstandingEngine().extractDeterministicSpecification(
+      'Create a realistic sunset Forza-style open world racing game with asphalt track and mountains.',
+    );
+    const dirWithVault = selectSceneDirectionForSpec(spec, manifest);
+    assert.equal(dirWithVault.weatherPreset, 'Sunset');
+    assert.equal(dirWithVault.assetSourceMode, 'vault_and_cc0');
+    assert.ok(dirWithVault.vehicleAsset);
+    assert.ok(dirWithVault.hdriAsset);
+
+    const dirEmpty = selectSceneDirectionForSpec(spec, null);
+    assert.equal(dirEmpty.assetSourceMode, 'procedural_fallback');
+
+    // Verify PolyHavenClient header & graceful offline degradation in cacheStarterPolyHavenPack
+    let sawUa = '';
+    const mockPh = new PolyHavenClient({
+      timeoutMs: 2000,
+      fetchFn: async (_url: URL | RequestInfo, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string> | undefined;
+        sawUa = headers?.['User-Agent'] ?? '';
+        throw new Error('fetch failed: simulated offline');
+      },
+    });
+    await assert.rejects(() => mockPh.listAssets('textures'));
+    assert.equal(sawUa, POLY_HAVEN_USER_AGENT);
+    const offlinePack = await cacheStarterPolyHavenPack(vaultRoot, mockPh);
+    assert.equal(offlinePack.offline, true);
+    assert.equal(offlinePack.attribution, 'Powered by Poly Haven');
+  } finally {
+    fs.rmSync(tmpVault, { recursive: true, force: true });
+  }
+});
+
+test('Forza-style racing generates AForgeTrackSpline, VehicleTuning/TrackSpec/SceneDirector JSONs, Niagara/Json modules, and UE5 PBR clear-coat/HDRI setup', async () => {
+  const spec = new PromptUnderstandingEngine().extractDeterministicSpecification(
+    'Create a Forza Horizon style open world night rain racing game with drift smoke, checkpoints, and telemetry HUD.',
+  );
+  const ueFiles = new UnrealProjectGenerator().generateBaseProject(spec, '5.4');
+  const codeRes = await new CodeGenerationEngine().generateSubsystemFiles(spec);
+  const assetRes = new AssetPipeline().generateAssetScripts(spec);
+  const allFiles = syncBuildCsDependencies([...ueFiles, ...codeRes.files, ...assetRes.files]);
+
+  assert.ok(allFiles.some((f) => f.relativePath === 'Config/SceneDirectorSpec.json'));
+  assert.ok(allFiles.some((f) => f.relativePath === 'Config/VehicleTuning.json'));
+  assert.ok(allFiles.some((f) => f.relativePath === 'Config/TrackSpec.json'));
+  assert.ok(allFiles.some((f) => f.relativePath.endsWith('Public/ForgeTrackSpline.h')));
+  assert.ok(allFiles.some((f) => f.relativePath.endsWith('Private/ForgeTrackSpline.cpp')));
+
+  const buildCs = allFiles.find((f) => f.relativePath.endsWith('.Build.cs'))?.content ?? '';
+  assert.ok(buildCs.includes('"ChaosVehicles"'));
+  assert.ok(buildCs.includes('"Niagara"'));
+  assert.ok(buildCs.includes('"Json"'));
+
+  const pawnCpp = allFiles.find((f) => f.relativePath.endsWith('Private/ForgeVehiclePawn.cpp'))?.content ?? '';
+  assert.ok(pawnCpp.includes('LoadVehicleTuningFromConfig'));
+  assert.ok(pawnCpp.includes('SetFieldOfView'));
+  assert.ok(pawnCpp.includes('DriftSmokeNiagara'));
+
+  const hudH = allFiles.find((f) => f.relativePath.endsWith('Public/ForgeHUDWidget.h'))?.content ?? '';
+  assert.ok(hudH.includes('UpdateForzaTelemetry'));
+
+  const setupWorld = allFiles.find((f) => f.relativePath === 'Content/Python/setup_world.py')?.content ?? '';
+  assert.ok(setupWorld.includes('M_ForgeCarPaint_ClearCoat'));
+  assert.ok(setupWorld.includes('InstancedStaticMeshComponent'));
+  assert.ok(setupWorld.includes('ForgeTrackSpline'));
+
+  const importer = allFiles.find((f) => f.relativePath === 'Content/Python/import_blender_assets.py')?.content ?? '';
+  assert.ok(importer.includes('TC_NORMALMAP'));
+  assert.ok(importer.includes('set_editor_property("srgb", False)'));
+  assert.ok(importer.includes('/Game/Vault'));
+  assert.ok(importer.includes('/Game/HDRI'));
+
+  const pyFiles = allFiles.filter((f) => f.category === 'blender_py' || f.category === 'ue_python');
+  for (const py of pyFiles) {
+    assert.ok(!py.content.includes('EditorLevelLibrary'));
+    execFileSync('python3', ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'], {
+      input: py.content,
+      encoding: 'utf8',
+    });
+  }
+});
+
+test('Workstation tier selects Qwen2.5-Coder 32B, AIModelManager.pullModel streams NDJSON progress, and opt-in cloud/3D adapters enforce guards', async () => {
+  const workstationHw: HardwareProfile = {
+    osPlatform: 'win32',
+    osRelease: '10.0.22631',
+    osArch: 'x64',
+    isWindows: true,
+    cpuModel: 'Threadripper 7970X',
+    cpuCores: 32,
+    totalRamGb: 64,
+    freeRamGb: 48,
+    gpuName: 'NVIDIA RTX 4090',
+    gpuVendor: 'NVIDIA',
+    vramGb: 24,
+    cudaSupported: true,
+    diskFreeGb: 500,
+    diskTotalGb: 2000,
+    recommendedTier: 'workstation',
+    economyModeRecommended: false,
+    detectedAt: new Date().toISOString(),
+  };
+  const wsSelection = selectOptimalModelsForHardware(workstationHw, false);
+  assert.equal(wsSelection.tier, 'workstation');
+  assert.equal(wsSelection.coder.ollamaTag, 'qwen2.5-coder:32b-instruct-q4_K_M');
+  assert.equal(matchOllamaModel(['qwen2.5-coder:32b'], 'qwen2.5-coder:32b-instruct-q4_K_M').installed, true);
+
+  // Opt-in adapters default off & guard remote hosts
+  assert.equal(resolveOptInCloudProvider(undefined).active, false);
+  assert.equal(
+    resolveOptInCloudProvider({ enabled: true, provider: 'openai_compatible', envKeyName: 'MISSING_KEY' }, {}).active,
+    false,
+  );
+  assert.equal(
+    resolveOptInCloudProvider({ enabled: true, provider: 'openai_compatible', envKeyName: 'CUSTOM_KEY' }, { CUSTOM_KEY: 'test-token' }).active,
+    true,
+  );
+
+  const remote3d = await probeOptInLocal3DGenerator({
+    enabled: true,
+    backend: 'trellis',
+    endpoint: 'https://remote-host.example.com:8080',
+  });
+  assert.equal(remote3d.available, false);
+  assert.ok(remote3d.reason.includes('Blocked non-loopback'));
+
+  // NDJSON /api/pull streaming check
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/pull' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write(`${JSON.stringify({ status: 'pulling manifest', completed: 0, total: 1000 })}\n`);
+      res.write(`${JSON.stringify({ status: 'downloading', completed: 500, total: 1000 })}\n`);
+      res.write(`${JSON.stringify({ status: 'success', completed: 1000, total: 1000 })}\n`);
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = server.address() as { port: number };
+    const mgr = new AIModelManager(`http://127.0.0.1:${addr.port}`);
+    const events: number[] = [];
+    const pullRes = await mgr.pullModel(
+      'qwen2.5-coder:7b-instruct-q4_K_M',
+      (p) => events.push(p.percent),
+    );
+    assert.equal(pullRes.ok, true);
+    assert.equal(pullRes.downloadedBytes, 1000);
+    assert.ok(events.includes(50) && events.includes(100));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
 

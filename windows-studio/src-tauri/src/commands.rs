@@ -44,6 +44,20 @@ pub fn get_studio_paths() -> Result<StudioPaths, String> {
     std::fs::create_dir_all(&paths.data_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&paths.projects_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&paths.models_root).map_err(|e| e.to_string())?;
+    let vault_root = PathBuf::from(&paths.data_root).join("asset_vault");
+    std::fs::create_dir_all(&vault_root).map_err(|e| e.to_string())?;
+    for sub in [
+        "vehicles",
+        "environments",
+        "props",
+        "textures",
+        "hdri",
+        "audio",
+        "cache",
+        "generated",
+    ] {
+        std::fs::create_dir_all(vault_root.join(sub)).map_err(|e| e.to_string())?;
+    }
     Ok(paths)
 }
 

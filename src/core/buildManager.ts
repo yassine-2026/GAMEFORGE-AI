@@ -91,6 +91,7 @@ export interface DetectedToolchain {
   windowsSdkVersion: string | null;
   ollamaBinaryFound: boolean;
   ollamaBinaryVersion: string | null;
+  wingetAvailable?: boolean;
 }
 
 function readUnrealVersion(ueRoot: string): string | null {
@@ -296,6 +297,18 @@ export class BuildManager {
       }
     }
 
+    let wingetAvailable = false;
+    if (process.platform === 'win32') {
+      if (signal?.aborted) throw createBuildAbortError();
+      try {
+        const { stdout } = await execFileWithAbort('winget', ['--version'], { timeoutMs: 2000, signal });
+        wingetAvailable = stdout.trim().length > 0;
+      } catch {
+        if (signal?.aborted) throw createBuildAbortError();
+        wingetAvailable = false;
+      }
+    }
+
     return {
       unrealEngineFound: Boolean(foundUeRoot),
       unrealEnginePath: foundUeRoot,
@@ -314,6 +327,7 @@ export class BuildManager {
       windowsSdkVersion: sdkInfo.version,
       ollamaBinaryFound,
       ollamaBinaryVersion,
+      wingetAvailable,
     };
   }
 

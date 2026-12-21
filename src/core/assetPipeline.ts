@@ -1048,38 +1048,85 @@ def ensure_directory(path: str):
     if not unreal.EditorAssetLibrary.does_directory_exist(path):
         unreal.EditorAssetLibrary.make_directory(path)
 
+def import_single_texture(full_path: str, destination_path: str) -> dict:
+    fname = os.path.basename(full_path)
+    base = os.path.splitext(fname)[0]
+    if not os.path.isfile(full_path) or os.path.getsize(full_path) <= 0:
+        return {"file": fname, "imported": False, "assetPath": ""}
+    ensure_directory(destination_path)
+    asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
+    task = unreal.AssetImportTask()
+    task.filename = full_path
+    task.destination_path = destination_path
+    task.automated = True
+    task.save = True
+    task.replace_existing = True
+    asset_tools.import_asset_tasks([task])
+    asset_path = f"{destination_path}/{base}"
+    exists = unreal.EditorAssetLibrary.does_asset_exist(asset_path)
+    if exists:
+        try:
+            tex = unreal.EditorAssetLibrary.load_asset(asset_path)
+            if tex is not None:
+                lower = base.lower()
+                if lower.endswith("_normal") or lower.endswith("_nor_gl") or lower.endswith("_n"):
+                    comp_enum = getattr(unreal, "TextureCompressionSettings", None)
+                    if comp_enum is not None and hasattr(comp_enum, "TC_NORMALMAP"):
+                        tex.set_editor_property("compression_settings", comp_enum.TC_NORMALMAP)
+                    tex.set_editor_property("srgb", False)
+                    unreal.EditorAssetLibrary.save_asset(asset_path, only_if_is_dirty=False)
+                elif lower.endswith("_orm") or lower.endswith("_arm") or lower.endswith("_roughness") or lower.endswith("_metallic"):
+                    tex.set_editor_property("srgb", False)
+                    unreal.EditorAssetLibrary.save_asset(asset_path, only_if_is_dirty=False)
+        except Exception:
+            pass
+    return {"file": fname, "imported": bool(exists), "assetPath": asset_path}
+
 def import_textures(textures_dir: str) -> list:
     imported = []
     if not os.path.isdir(textures_dir):
         return imported
-    ensure_directory("/Game/Textures")
-    asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
     for fname in sorted(os.listdir(textures_dir)):
-        if not fname.lower().endswith(".png"):
+        if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".tga")):
             continue
-        full_path = os.path.join(textures_dir, fname)
-        if os.path.getsize(full_path) <= 0:
-            continue
-        base = os.path.splitext(fname)[0]
-        task = unreal.AssetImportTask()
-        task.filename = full_path
-        task.destination_path = "/Game/Textures"
-        task.automated = True
-        task.save = True
-        task.replace_existing = True
-        asset_tools.import_asset_tasks([task])
-        asset_path = f"/Game/Textures/{base}"
-        exists = unreal.EditorAssetLibrary.does_asset_exist(asset_path)
-        if exists and base.endswith("_ORM"):
-            try:
-                tex = unreal.EditorAssetLibrary.load_asset(asset_path)
-                if tex is not None:
-                    tex.set_editor_property("srgb", False)
-                    unreal.EditorAssetLibrary.save_asset(asset_path, only_if_is_dirty=False)
-            except Exception:
-                pass
-        imported.append({"file": fname, "imported": bool(exists), "assetPath": asset_path})
+        imported.append(import_single_texture(os.path.join(textures_dir, fname), "/Game/Textures"))
     return imported
+
+def import_vault_assets_from_director(project_dir: str, enable_nanite: bool) -> dict:
+    spec_path = os.path.join(project_dir, "Config", "SceneDirectorSpec.json")
+    vault_meshes = []
+    vault_textures = []
+    vault_hdris = []
+    if not os.path.isfile(spec_path):
+        return {"meshes": vault_meshes, "textures": vault_textures, "hdris": vault_hdris}
+    try:
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            director = json.load(fh)
+    except Exception:
+        return {"meshes": vault_meshes, "textures": vault_textures, "hdris": vault_hdris}
+
+    mesh_candidates = []
+    if director.get("vehicleAssetPath"):
+        mesh_candidates.append(director["vehicleAssetPath"])
+    mesh_candidates.extend(director.get("environmentAssetPaths") or [])
+    mesh_candidates.extend(director.get("roadsidePropPaths") or [])
+    for mpath in mesh_candidates:
+        if isinstance(mpath, str) and os.path.isfile(mpath) and mpath.lower().endswith((".fbx", ".glb", ".gltf", ".obj")):
+            vault_meshes.append(import_fbx(mpath, "/Game/Vault", enable_nanite))
+
+    hdri_path = director.get("hdriAssetPath")
+    if isinstance(hdri_path, str) and os.path.isfile(hdri_path):
+        vault_hdris.append(import_single_texture(hdri_path, "/Game/HDRI"))
+
+    for key in ("trackTextures", "terrainTextures"):
+        tset = director.get(key)
+        if isinstance(tset, dict):
+            for map_field in ("albedoPath", "normalPath", "roughnessPath", "metallicPath", "ormPath"):
+                tp = tset.get(map_field)
+                if isinstance(tp, str) and os.path.isfile(tp):
+                    vault_textures.append(import_single_texture(tp, "/Game/Textures"))
+
+    return {"meshes": vault_meshes, "textures": vault_textures, "hdris": vault_hdris}
 
 def create_material_instance(asset_base: str):
     ensure_directory("/Game/Materials")
@@ -1122,7 +1169,7 @@ def import_fbx(fbx_path: str, destination_path: str, enable_nanite: bool) -> dic
     base = os.path.splitext(os.path.basename(fbx_path))[0]
     size_bytes = os.path.getsize(fbx_path) if os.path.exists(fbx_path) else 0
     if size_bytes <= 0:
-        unreal.log_error(f"GAMEFORGE AI: Empty or missing FBX asset at {fbx_path}; skipped.")
+        unreal.log_error(f"GAMEFORGE AI: Empty or missing FBX/mesh asset at {fbx_path}; skipped.")
         return {"file": os.path.basename(fbx_path), "sizeBytes": size_bytes, "imported": False, "assetPath": ""}
 
     ensure_directory(destination_path)
@@ -1134,7 +1181,7 @@ def import_fbx(fbx_path: str, destination_path: str, enable_nanite: bool) -> dic
     task.replace_existing = True
 
     fbx_ui_cls = getattr(unreal, "FbxImportUI", None)
-    if fbx_ui_cls is not None:
+    if fbx_ui_cls is not None and fbx_path.lower().endswith(".fbx"):
         try:
             options = fbx_ui_cls()
             options.set_editor_property("import_mesh", True)
@@ -1179,18 +1226,31 @@ if __name__ == "__main__":
     texture_results = import_textures(os.path.join(exports_dir, "Textures"))
     if os.path.isdir(exports_dir):
         for fname in sorted(os.listdir(exports_dir)):
-            if fname.lower().endswith(".fbx"):
+            if fname.lower().endswith((".fbx", ".glb", ".gltf")):
                 results.append(import_fbx(os.path.join(exports_dir, fname), "/Game/Meshes", nanite_cfg))
     else:
         unreal.log_warning(f"GAMEFORGE AI: Exports directory not found at {exports_dir}")
 
+    vault_results = import_vault_assets_from_director(project_dir, nanite_cfg)
+    results.extend(vault_results["meshes"])
+    texture_results.extend(vault_results["textures"])
+
     os.makedirs(exports_dir, exist_ok=True)
     manifest_path = os.path.join(exports_dir, "import_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as fh:
-        json.dump({"importedAssets": results, "importedTextures": texture_results, "naniteEnabled": nanite_cfg}, fh, indent=2)
-    unreal.log(f"GAMEFORGE_IMPORT_MANIFEST: {manifest_path} ({len(results)} FBX, {len(texture_results)} PNG)")
+        json.dump(
+            {
+                "importedAssets": results,
+                "importedTextures": texture_results,
+                "importedHdris": vault_results["hdris"],
+                "naniteEnabled": nanite_cfg,
+            },
+            fh,
+            indent=2,
+        )
+    unreal.log(f"GAMEFORGE_IMPORT_MANIFEST: {manifest_path} ({len(results)} meshes, {len(texture_results)} textures)")
     if len(results) > 0 and not any(item.get("imported") for item in results):
-        unreal.log_error("GAMEFORGE AI: Non-empty FBX assets existed on disk but none imported into /Game/Meshes.")
+        unreal.log_error("GAMEFORGE AI: Non-empty FBX/mesh assets existed on disk but none imported into /Game/Meshes or /Game/Vault.")
         sys.exit(1)
 `,
     });

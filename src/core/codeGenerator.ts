@@ -88,6 +88,8 @@ const VALID_UE5_INCLUDE_PREFIXES = new Set([
   'Templates',
   'Internationalization',
   'Serialization',
+  'Dom',
+  'JsonUtilities',
   'AssetRegistry',
   'Audio',
   'Camera',
@@ -140,6 +142,10 @@ const MODULE_DETECTION_RULES: Array<{ moduleName: string; patterns: RegExp[] }> 
   {
     moduleName: 'Niagara',
     patterns: [/#include\s+"Niagara/, /\bUNiagaraFunctionLibrary\b/, /\bUNiagaraComponent\b/],
+  },
+  {
+    moduleName: 'Json',
+    patterns: [/#include\s+"(?:Dom\/JsonObject\.h|Serialization\/Json)/, /\bFJsonSerializer\b/, /\bFJsonObject\b/],
   },
   {
     moduleName: 'AIModule',
@@ -703,6 +709,8 @@ ${
 
 class USpringArmComponent;
 class UCameraComponent;
+class UNiagaraComponent;
+class UAudioComponent;
 class UChaosWheeledVehicleMovementComponent;
 class AController;
 
@@ -714,6 +722,7 @@ class ${api} AForgeVehiclePawn : public AWheeledVehiclePawn
 public:
 \tAForgeVehiclePawn();
 
+\tvirtual void Tick(float DeltaTime) override;
 \tvirtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
 
 \tUFUNCTION(BlueprintCallable, Category = "GameForge|Vehicle")
@@ -737,8 +746,23 @@ public:
 \tUFUNCTION(BlueprintCallable, Category = "GameForge|Vehicle")
 \tvoid ExitVehicle();
 
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Vehicle")
+\tvoid LoadVehicleTuningFromConfig();
+
 \tUFUNCTION(BlueprintPure, Category = "GameForge|Vehicle")
 \tfloat GetSpeedKmh() const;
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Vehicle")
+\tfloat GetSpeedMph() const;
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Vehicle")
+\tfloat GetCurrentRpm() const { return EstimatedRpm; }
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Vehicle")
+\tint32 GetCurrentGear() const { return EstimatedGear; }
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Vehicle")
+\tfloat GetDriftScore() const { return DriftScore; }
 
 protected:
 \tvirtual void BeginPlay() override;
@@ -752,13 +776,44 @@ protected:
 \tUPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GameForge|Camera")
 \tTObjectPtr<UCameraComponent> HoodCamera;
 
+\tUPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GameForge|VFX")
+\tTObjectPtr<UNiagaraComponent> DriftSmokeNiagara;
+
+\tUPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GameForge|Audio")
+\tTObjectPtr<UAudioComponent> EngineAudioComponent;
+
 \tUPROPERTY()
 \tTObjectPtr<APawn> StoredDriverPawn;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Tuning")
+\tfloat BaseCameraFov = 85.0f;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Tuning")
+\tfloat MaxSpeedCameraFov = 105.0f;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Tuning")
+\tfloat FovScaleMaxSpeedKmh = 280.0f;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Tuning")
+\tfloat MaxTorqueNm = 780.0f;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Tuning")
+\tfloat MaxEngineRpm = 8400.0f;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Tuning")
+\tfloat IdleEngineRpm = 1000.0f;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Tuning")
+\tfloat DownforceFactor = 1.8f;
 
 private:
 \tvoid OnHandbrakePressed();
 \tvoid OnHandbrakeReleased();
 \tbool bUsingHoodCamera = false;
+\tbool bHandbrakeActive = false;
+\tfloat EstimatedRpm = 1000.0f;
+\tint32 EstimatedGear = 1;
+\tfloat DriftScore = 0.0f;
 };
 `,
         },
@@ -769,9 +824,16 @@ private:
           content: `#include "ForgeVehiclePawn.h"
 #include "Camera/CameraComponent.h"
 #include "ChaosWheeledVehicleMovementComponent.h"
+#include "Components/AudioComponent.h"
 #include "Components/InputComponent.h"
-#include "GameFramework/SpringArmComponent.h"
+#include "Dom/JsonObject.h"
 #include "GameFramework/Controller.h"
+#include "GameFramework/SpringArmComponent.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "NiagaraComponent.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 
 AForgeVehiclePawn::AForgeVehiclePawn()
 {
@@ -779,28 +841,174 @@ AForgeVehiclePawn::AForgeVehiclePawn()
 
 \tVehicleSpringArm = CreateDefaultSubobject<USpringArmComponent>(TEXT("VehicleSpringArm"));
 \tVehicleSpringArm->SetupAttachment(RootComponent);
-\tVehicleSpringArm->TargetArmLength = 620.0f;
+\tVehicleSpringArm->TargetArmLength = 610.0f;
 \tVehicleSpringArm->SocketOffset = FVector(0.0f, 0.0f, 175.0f);
 \tVehicleSpringArm->bEnableCameraLag = true;
-\tVehicleSpringArm->CameraLagSpeed = 6.5f;
+\tVehicleSpringArm->CameraLagSpeed = 7.5f;
+\tVehicleSpringArm->bEnableCameraRotationLag = true;
+\tVehicleSpringArm->CameraRotationLagSpeed = 8.0f;
 \tVehicleSpringArm->bUsePawnControlRotation = true;
 
 \tVehicleCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("VehicleCamera"));
 \tVehicleCamera->SetupAttachment(VehicleSpringArm);
+\tVehicleCamera->FieldOfView = BaseCameraFov;
 \tVehicleCamera->bAutoActivate = true;
 
 \tHoodCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("HoodCamera"));
 \tHoodCamera->SetupAttachment(RootComponent);
 \tHoodCamera->SetRelativeLocation(FVector(120.0f, 0.0f, 115.0f));
+\tHoodCamera->FieldOfView = 92.0f;
 \tHoodCamera->bAutoActivate = false;
+
+\tDriftSmokeNiagara = CreateDefaultSubobject<UNiagaraComponent>(TEXT("DriftSmokeNiagara"));
+\tDriftSmokeNiagara->SetupAttachment(RootComponent);
+\tDriftSmokeNiagara->SetRelativeLocation(FVector(-140.0f, 0.0f, 20.0f));
+\tDriftSmokeNiagara->bAutoActivate = false;
+
+\tEngineAudioComponent = CreateDefaultSubobject<UAudioComponent>(TEXT("EngineAudioComponent"));
+\tEngineAudioComponent->SetupAttachment(RootComponent);
+\tEngineAudioComponent->bAutoActivate = false;
 }
 
 void AForgeVehiclePawn::BeginPlay()
 {
 \tSuper::BeginPlay();
+\tLoadVehicleTuningFromConfig();
 \tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
 \t{
 \t\tMovement->bReverseAsBrake = true;
+\t}
+}
+
+void AForgeVehiclePawn::LoadVehicleTuningFromConfig()
+{
+\tconst FString ConfigPath = FPaths::Combine(FPaths::ProjectConfigDir(), TEXT("VehicleTuning.json"));
+\tFString JsonText;
+\tif (!FFileHelper::LoadFileToString(JsonText, *ConfigPath))
+\t{
+\t\treturn;
+\t}
+
+\tTSharedPtr<FJsonObject> Root;
+\tconst TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(JsonText);
+\tif (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid())
+\t{
+\t\treturn;
+\t}
+
+\tdouble ParsedVal = 0.0;
+\tif (Root->TryGetNumberField(TEXT("maxTorqueNm"), ParsedVal))
+\t{
+\t\tMaxTorqueNm = static_cast<float>(ParsedVal);
+\t}
+\tif (Root->TryGetNumberField(TEXT("maxRpm"), ParsedVal))
+\t{
+\t\tMaxEngineRpm = static_cast<float>(ParsedVal);
+\t}
+\tif (Root->TryGetNumberField(TEXT("idleRpm"), ParsedVal))
+\t{
+\t\tIdleEngineRpm = static_cast<float>(ParsedVal);
+\t}
+\tif (Root->TryGetNumberField(TEXT("downforceFactor"), ParsedVal))
+\t{
+\t\tDownforceFactor = static_cast<float>(ParsedVal);
+\t}
+\tif (Root->TryGetNumberField(TEXT("baseFovDeg"), ParsedVal))
+\t{
+\t\tBaseCameraFov = static_cast<float>(ParsedVal);
+\t}
+\tif (Root->TryGetNumberField(TEXT("maxSpeedFovDeg"), ParsedVal))
+\t{
+\t\tMaxSpeedCameraFov = static_cast<float>(ParsedVal);
+\t}
+\tif (Root->TryGetNumberField(TEXT("fovScaleMaxSpeedKmh"), ParsedVal))
+\t{
+\t\tFovScaleMaxSpeedKmh = FMath::Max(60.0f, static_cast<float>(ParsedVal));
+\t}
+
+\tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
+\t{
+\t\tMovement->EngineSetup.MaxTorque = MaxTorqueNm;
+\t\tMovement->EngineSetup.MaxRPM = MaxEngineRpm;
+\t\tMovement->EngineSetup.EngineIdleRPM = IdleEngineRpm;
+\t\tif (Root->TryGetNumberField(TEXT("dragCoefficient"), ParsedVal))
+\t\t{
+\t\t\tMovement->DragCoefficient = static_cast<float>(ParsedVal);
+\t\t}
+\t\tif (Root->TryGetNumberField(TEXT("finalDriveRatio"), ParsedVal))
+\t\t{
+\t\t\tMovement->TransmissionSetup.FinalRatio = static_cast<float>(ParsedVal);
+\t\t}
+\t\tconst TArray<TSharedPtr<FJsonValue>>* GearArray = nullptr;
+\t\tif (Root->TryGetArrayField(TEXT("gearRatios"), GearArray) && GearArray->Num() > 0)
+\t\t{
+\t\t\tMovement->TransmissionSetup.ForwardGearRatios.Empty();
+\t\t\tfor (const TSharedPtr<FJsonValue>& Entry : *GearArray)
+\t\t\t{
+\t\t\t\tMovement->TransmissionSetup.ForwardGearRatios.Add(static_cast<float>(Entry->AsNumber()));
+\t\t\t}
+\t\t}
+\t\tMovement->DownforceCoefficient = DownforceFactor;
+\t}
+}
+
+void AForgeVehiclePawn::Tick(float DeltaTime)
+{
+\tSuper::Tick(DeltaTime);
+
+\tconst float SpeedKmh = GetSpeedKmh();
+\tconst float SpeedNorm = FMath::Clamp(SpeedKmh / FMath::Max(60.0f, FovScaleMaxSpeedKmh), 0.0f, 1.0f);
+
+\t// Dynamic Speed FOV scaling for Forza-style velocity sensation
+\tif (VehicleCamera)
+\t{
+\t\tconst float TargetFov = FMath::Lerp(BaseCameraFov, MaxSpeedCameraFov, SpeedNorm);
+\t\tVehicleCamera->SetFieldOfView(FMath::FInterpTo(VehicleCamera->FieldOfView, TargetFov, DeltaTime, 6.0f));
+\t}
+
+\t// Telemetry estimation & Chaos engine RPM sync
+\tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
+\t{
+\t\tEstimatedGear = FMath::Max(1, Movement->GetCurrentGear());
+\t\tEstimatedRpm = FMath::Max(IdleEngineRpm, Movement->GetEngineRotationSpeed());
+\t}
+\telse
+\t{
+\t\tEstimatedGear = FMath::Clamp(1 + FMath::FloorToInt(SpeedKmh / 48.0f), 1, 7);
+\t\tEstimatedRpm = FMath::Lerp(IdleEngineRpm, MaxEngineRpm, SpeedNorm);
+\t}
+
+\tif (EngineAudioComponent)
+\t{
+\t\tEngineAudioComponent->SetFloatParameter(TEXT("RPM"), EstimatedRpm);
+\t}
+
+\t// Lateral drift detection & Niagara tire smoke hook
+\tconst FVector Vel = GetVelocity();
+\tconst float SpeedSq = Vel.SizeSquared2D();
+\tbool bDrifting = false;
+\tif (SpeedSq > 160000.0f)
+\t{
+\t\tconst FVector Forward = GetActorForwardVector().GetSafeNormal2D();
+\t\tconst FVector VelDir = Vel.GetSafeNormal2D();
+\t\tconst float LateralDot = FMath::Abs(FVector::CrossProduct(Forward, VelDir).Z);
+\t\tbDrifting = bHandbrakeActive || LateralDot > 0.24f;
+\t\tif (bDrifting)
+\t\t{
+\t\t\tDriftScore += (LateralDot * SpeedKmh) * DeltaTime;
+\t\t}
+\t}
+
+\tif (DriftSmokeNiagara)
+\t{
+\t\tif (bDrifting && !DriftSmokeNiagara->IsActive())
+\t\t{
+\t\t\tDriftSmokeNiagara->Activate(true);
+\t\t}
+\t\telse if (!bDrifting && DriftSmokeNiagara->IsActive())
+\t\t{
+\t\t\tDriftSmokeNiagara->Deactivate();
+\t\t}
 \t}
 }
 
@@ -846,6 +1054,7 @@ void AForgeVehiclePawn::ApplySteering(float Value)
 
 void AForgeVehiclePawn::SetHandbrakePressed(bool bPressed)
 {
+\tbHandbrakeActive = bPressed;
 \tif (UChaosWheeledVehicleMovementComponent* Movement = Cast<UChaosWheeledVehicleMovementComponent>(GetVehicleMovementComponent()))
 \t{
 \t\tMovement->SetHandbrakeInput(bPressed);
@@ -904,6 +1113,11 @@ void AForgeVehiclePawn::ExitVehicle()
 float AForgeVehiclePawn::GetSpeedKmh() const
 {
 \treturn GetVelocity().Size() * 0.036f;
+}
+
+float AForgeVehiclePawn::GetSpeedMph() const
+{
+\treturn GetSpeedKmh() * 0.621371f;
 }
 `,
         },
@@ -1147,6 +1361,232 @@ bool AForgeRaceManager::NotifyCheckpointReached(int32 CheckpointIndex, bool bIsS
 \t\t}
 \t}
 \treturn true;
+}
+`,
+        },
+        {
+          relativePath: `Source/${mod}/Public/ForgeTrackSpline.h`,
+          category: 'cpp_header',
+          system: 'RaceSystem',
+          content: `#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "ForgeTrackSpline.generated.h"
+
+class USplineComponent;
+class USplineMeshComponent;
+class UStaticMesh;
+
+UCLASS()
+class ${api} AForgeTrackSpline : public AActor
+{
+\tGENERATED_BODY()
+
+public:
+\tAForgeTrackSpline();
+
+\tvirtual void OnConstruction(const FTransform& Transform) override;
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Track")
+\tvoid LoadTrackSpecFromConfig();
+
+\tUFUNCTION(BlueprintCallable, Category = "GameForge|Track")
+\tvoid RebuildTrackCircuit();
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Track")
+\tint32 GetPointCount() const;
+
+\tUFUNCTION(BlueprintPure, Category = "GameForge|Track")
+\tfloat GetTrackLengthMeters() const;
+
+protected:
+\tvirtual void BeginPlay() override;
+
+\tUPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GameForge|Track")
+\tTObjectPtr<USplineComponent> TrackSpline;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Track")
+\tTObjectPtr<UStaticMesh> RoadSegmentMesh;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Track")
+\tfloat RoadWidthCm = 1400.0f;
+
+\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GameForge|Track")
+\tbool bClosedLoop = true;
+
+private:
+\tUPROPERTY()
+\tTArray<TObjectPtr<USplineMeshComponent>> SpawnedSplineSegments;
+};
+`,
+        },
+        {
+          relativePath: `Source/${mod}/Private/ForgeTrackSpline.cpp`,
+          category: 'cpp_source',
+          system: 'RaceSystem',
+          content: `#include "ForgeTrackSpline.h"
+#include "Components/SplineComponent.h"
+#include "Components/SplineMeshComponent.h"
+#include "Dom/JsonObject.h"
+#include "Engine/StaticMesh.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+
+AForgeTrackSpline::AForgeTrackSpline()
+{
+\tPrimaryActorTick.bCanEverTick = false;
+
+\tTrackSpline = CreateDefaultSubobject<USplineComponent>(TEXT("TrackSpline"));
+\tRootComponent = TrackSpline;
+\tTrackSpline->SetClosedLoop(true);
+
+\tstatic ConstructorHelpers::FObjectFinder<UStaticMesh> DefaultCube(TEXT("/Engine/BasicShapes/Cube.Cube"));
+\tif (DefaultCube.Succeeded())
+\t{
+\t\tRoadSegmentMesh = DefaultCube.Object;
+\t}
+}
+
+void AForgeTrackSpline::OnConstruction(const FTransform& Transform)
+{
+\tSuper::OnConstruction(Transform);
+\tLoadTrackSpecFromConfig();
+\tRebuildTrackCircuit();
+}
+
+void AForgeTrackSpline::BeginPlay()
+{
+\tSuper::BeginPlay();
+\tif (SpawnedSplineSegments.Num() == 0)
+\t{
+\t\tLoadTrackSpecFromConfig();
+\t\tRebuildTrackCircuit();
+\t}
+}
+
+void AForgeTrackSpline::LoadTrackSpecFromConfig()
+{
+\tif (!TrackSpline)
+\t{
+\t\treturn;
+\t}
+
+\tconst FString ConfigPath = FPaths::Combine(FPaths::ProjectConfigDir(), TEXT("TrackSpec.json"));
+\tFString JsonText;
+\tif (!FFileHelper::LoadFileToString(JsonText, *ConfigPath))
+\t{
+\t\t// Safe default 12-point oval if TrackSpec.json is missing
+\t\tTrackSpline->ClearSplinePoints(false);
+\t\tfor (int32 Idx = 0; Idx < 12; ++Idx)
+\t\t{
+\t\t\tconst float Angle = (static_cast<float>(Idx) / 12.0f) * UE_TWO_PI;
+\t\t\tconst FVector Pos(FMath::Cos(Angle) * 6500.0f, FMath::Sin(Angle) * 4200.0f, 25.0f);
+\t\t\tTrackSpline->AddSplinePoint(Pos, ESplineCoordinateSpace::Local, false);
+\t\t}
+\t\tTrackSpline->SetClosedLoop(true, true);
+\t\tTrackSpline->UpdateSpline();
+\t\treturn;
+\t}
+
+\tTSharedPtr<FJsonObject> Root;
+\tconst TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(JsonText);
+\tif (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid())
+\t{
+\t\treturn;
+\t}
+
+\tdouble WidthVal = 1400.0;
+\tif (Root->TryGetNumberField(TEXT("roadWidthCm"), WidthVal))
+\t{
+\t\tRoadWidthCm = static_cast<float>(WidthVal);
+\t}
+\tbool bLoop = true;
+\tif (Root->TryGetBoolField(TEXT("closedLoop"), bLoop))
+\t{
+\t\tbClosedLoop = bLoop;
+\t}
+
+\tconst TArray<TSharedPtr<FJsonValue>>* PointsArr = nullptr;
+\tif (Root->TryGetArrayField(TEXT("points"), PointsArr) && PointsArr->Num() >= 4)
+\t{
+\t\tTrackSpline->ClearSplinePoints(false);
+\t\tfor (const TSharedPtr<FJsonValue>& Item : *PointsArr)
+\t\t{
+\t\t\tconst TSharedPtr<FJsonObject> PtObj = Item->AsObject();
+\t\t\tif (!PtObj.IsValid()) continue;
+\t\t\tdouble X = 0.0;
+\t\t\tdouble Y = 0.0;
+\t\t\tdouble Z = 25.0;
+\t\t\tPtObj->TryGetNumberField(TEXT("x"), X);
+\t\t\tPtObj->TryGetNumberField(TEXT("y"), Y);
+\t\t\tPtObj->TryGetNumberField(TEXT("z"), Z);
+\t\t\tTrackSpline->AddSplinePoint(FVector(X, Y, Z), ESplineCoordinateSpace::Local, false);
+\t\t}
+\t\tTrackSpline->SetClosedLoop(bClosedLoop, true);
+\t\tTrackSpline->UpdateSpline();
+\t}
+}
+
+void AForgeTrackSpline::RebuildTrackCircuit()
+{
+\tfor (USplineMeshComponent* Seg : SpawnedSplineSegments)
+\t{
+\t\tif (Seg)
+\t\t{
+\t\t\tSeg->DestroyComponent();
+\t\t}
+\t}
+\tSpawnedSplineSegments.Empty();
+
+\tif (!TrackSpline || !RoadSegmentMesh)
+\t{
+\t\treturn;
+\t}
+
+\tconst int32 NumPoints = TrackSpline->GetNumberOfSplinePoints();
+\tif (NumPoints < 2)
+\t{
+\t\treturn;
+\t}
+
+\tconst int32 NumSegments = bClosedLoop ? NumPoints : NumPoints - 1;
+\tconst FVector2D RoadScale(RoadWidthCm / 100.0f, 0.35f);
+\tfor (int32 Idx = 0; Idx < NumSegments; ++Idx)
+\t{
+\t\tconst int32 NextIdx = (Idx + 1) % NumPoints;
+\t\tUSplineMeshComponent* SplineMesh = NewObject<USplineMeshComponent>(this);
+\t\tif (!SplineMesh) continue;
+
+\t\tSplineMesh->SetMobility(EComponentMobility::Static);
+\t\tSplineMesh->SetStaticMesh(RoadSegmentMesh);
+\t\tSplineMesh->SetStartScale(RoadScale);
+\t\tSplineMesh->SetEndScale(RoadScale);
+\t\tSplineMesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+\t\tSplineMesh->SetCollisionProfileName(TEXT("BlockAll"));
+
+\t\tconst FVector StartPos = TrackSpline->GetLocationAtSplinePoint(Idx, ESplineCoordinateSpace::Local);
+\t\tconst FVector StartTan = TrackSpline->GetTangentAtSplinePoint(Idx, ESplineCoordinateSpace::Local);
+\t\tconst FVector EndPos = TrackSpline->GetLocationAtSplinePoint(NextIdx, ESplineCoordinateSpace::Local);
+\t\tconst FVector EndTan = TrackSpline->GetTangentAtSplinePoint(NextIdx, ESplineCoordinateSpace::Local);
+
+\t\tSplineMesh->SetStartAndEnd(StartPos, StartTan, EndPos, EndTan, true);
+\t\tSplineMesh->AttachToComponent(TrackSpline, FAttachmentTransformRules::KeepRelativeTransform);
+\t\tSplineMesh->RegisterComponent();
+\t\tSpawnedSplineSegments.Add(SplineMesh);
+\t}
+}
+
+int32 AForgeTrackSpline::GetPointCount() const
+{
+\treturn TrackSpline ? TrackSpline->GetNumberOfSplinePoints() : 0;
+}
+
+float AForgeTrackSpline::GetTrackLengthMeters() const
+{
+\treturn TrackSpline ? (TrackSpline->GetSplineLength() * 0.01f) : 0.0f;
 }
 `,
         },
@@ -1723,6 +2163,19 @@ public:
 
 \tUFUNCTION(BlueprintImplementableEvent, Category = "GameForge|UI")
 \tvoid UpdateRaceTelemetry(int32 CurrentLap, int32 TotalLaps, float ElapsedSeconds, float SpeedKmh);
+
+\tUFUNCTION(BlueprintImplementableEvent, Category = "GameForge|UI")
+\tvoid UpdateForzaTelemetry(
+\t\tfloat SpeedKmh,
+\t\tfloat SpeedMph,
+\t\tfloat Rpm,
+\t\tint32 Gear,
+\t\tint32 CurrentLap,
+\t\tint32 TotalLaps,
+\t\tfloat ElapsedSeconds,
+\t\tfloat CheckpointDistanceMeters,
+\t\tint32 RacePosition,
+\t\tfloat DriftScore);
 };
 `,
         },
@@ -1946,7 +2399,7 @@ public:
 #include "ForgeCharacter.h"
 #include "ForgePlayerController.h"
 #include "Kismet/GameplayStatics.h"
-${subsystems.has('Vehicle') ? '#include "ForgeVehiclePawn.h"\n' : ''}${subsystems.has('RaceSystem') ? '#include "ForgeRaceManager.h"\n' : ''}${subsystems.has('Mission') ? '#include "ForgeMissionSubsystem.h"\n' : ''}${subsystems.has('PoliceSystem') ? '#include "ForgePoliceSubsystem.h"\n' : ''}
+${subsystems.has('Vehicle') ? '#include "ForgeVehiclePawn.h"\n' : ''}${subsystems.has('RaceSystem') ? '#include "ForgeRaceManager.h"\n#include "ForgeTrackSpline.h"\n' : ''}${subsystems.has('Mission') ? '#include "ForgeMissionSubsystem.h"\n' : ''}${subsystems.has('PoliceSystem') ? '#include "ForgePoliceSubsystem.h"\n' : ''}
 void A${mod}CoreFunctionalTest::StartTest()
 {
 \tSuper::StartTest();
@@ -1975,6 +2428,14 @@ ${
 \t}
 \tRaceVehicle->ApplyThrottle(1.0f);
 \tRaceVehicle->ApplySteering(0.25f);
+\tif (AForgeTrackSpline* SplineTrack = Cast<AForgeTrackSpline>(UGameplayStatics::GetActorOfClass(World, AForgeTrackSpline::StaticClass())))
+\t{
+\t\tif (SplineTrack->GetPointCount() < 4)
+\t\t{
+\t\t\tFinishTest(EFunctionalTestResult::Failed, TEXT("ForgeTrackSpline circuit has fewer than 4 spline points."));
+\t\t\treturn;
+\t\t}
+\t}
 \tif (AForgeRaceManager* RaceMgr = Cast<AForgeRaceManager>(UGameplayStatics::GetActorOfClass(World, AForgeRaceManager::StaticClass())))
 \t{
 \t\tRaceMgr->StartRace();

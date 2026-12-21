@@ -496,6 +496,9 @@ export interface AutonomousBuildTrace {
   createdAssets?: AssetVerificationRecord[];
   executionLogs?: string[];
   acceptanceReport?: AcceptanceTestReport;
+  assetSourceMode?: 'vault_and_cc0' | 'mixed' | 'procedural_fallback';
+  weatherPreset?: string;
+  polyHavenAttributed?: boolean;
   cancelled?: boolean;
   finalSummary: {
     ar: string;

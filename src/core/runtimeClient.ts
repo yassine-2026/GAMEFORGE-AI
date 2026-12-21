@@ -4,6 +4,7 @@ import {
   matchOllamaModel,
   selectOptimalModelsForHardware,
 } from './aiModelManager';
+import { selectSceneDirectionForSpec } from './assetLibrary';
 import { AssetPipeline } from './assetPipeline';
 import { AutoQAEngine } from './autoQAEngine';
 import { CodeGenerationEngine, syncBuildCsDependencies } from './codeGenerator';
@@ -435,7 +436,50 @@ export async function runInstallerFlow(
   }
 
   // Native Windows Tauri Desktop Flow: runs real Rust probes & safe winget/ollama installs
+  const runId = `tauri_inst_${Date.now()}`;
+  const startedAtMs = Date.now();
   const stages = createEmptyStages();
+  const emitDesktopProgress = (
+    phaseId: number,
+    phaseKey: string,
+    operation: string,
+    status: InstallerProgressEvent['status'] = 'running',
+    error?: string,
+    percentOverride?: number,
+  ) => {
+    const percent =
+      typeof percentOverride === 'number'
+        ? Math.min(100, Math.max(0, Math.round(percentOverride)))
+        : Math.min(100, Math.max(0, Math.round((phaseId / 20) * 100)));
+    const elapsedSec = Math.max(0.05, (Date.now() - startedAtMs) / 1000);
+    const estTotalSec = percent > 0 ? (elapsedSec * 100) / percent : null;
+    const etaSeconds =
+      status === 'completed'
+        ? 0
+        : estTotalSec !== null
+          ? Math.max(0, Math.round(estTotalSec - elapsedSec))
+          : null;
+    options?.onProgress?.({
+      runId,
+      phaseId,
+      phaseKey,
+      operation,
+      percent,
+      downloadedBytes: 0,
+      totalBytes: null,
+      speedBytesPerSec: null,
+      etaSeconds,
+      status,
+      error,
+      timestamp: new Date().toISOString(),
+    });
+  };
+  const checkDesktopAbort = () => {
+    if (options?.signal?.aborted) {
+      emitDesktopProgress(0, 'cancelled', 'Installation cancelled by user.', 'cancelled');
+      throw new DOMException('Cancelled by user.', 'AbortError');
+    }
+  };
   const setStage = (
     id: number,
     status: InstallerStageResult['status'],
@@ -453,9 +497,11 @@ export async function runInstallerFlow(
         errorReason,
         timestamp: new Date().toISOString(),
       };
+      emitDesktopProgress(id, stages[idx].key, detail, 'running', errorReason);
     }
   };
 
+  checkDesktopAbort();
   await tauriInvoke('get_studio_paths');
   const hw = await tauriInvoke<RustHardwareSnapshot>('detect_windows_hardware');
   const hwProfile = mapHardwareProfile(hw);
@@ -469,12 +515,14 @@ export async function runInstallerFlow(
   setStage(6, hw.cuda_supported ? 'completed' : 'warning', 100, hw.cuda_supported ? 'NVIDIA CUDA available' : 'CUDA not available');
   setStage(7, hw.disk_free_gb >= 15 ? 'completed' : 'warning', 100, `${hw.disk_free_gb} GB free / ${hw.disk_total_gb} GB total`);
   setStage(8, 'completed', 100, `Profile: ${hw.profile_label} · Planner: ${pair.planner.ollamaTag} · Coder: ${pair.coder.ollamaTag}`);
-  setStage(9, 'completed', 100, 'Local GameForgeAI workspace directories ready');
+  setStage(9, 'completed', 100, 'Local GameForgeAI workspace & asset_vault/ (8 folders) ready');
+  checkDesktopAbort();
 
   let toolchain = await tauriInvoke<RustToolchainSnapshot>('detect_toolchain', { customUePath: null });
   let ollama = await tauriInvoke<RustOllamaStatus>('check_ollama_status', { endpoint: null });
 
   if (!ollama.running && toolchain.winget_available && hw.is_windows) {
+    emitDesktopProgress(10, 'ollama_install', 'Installing Ollama via winget (Ollama.Ollama)...');
     try {
       await tauriInvoke<RustCommandOutput>('install_winget_package', { packageId: 'Ollama.Ollama' });
       ollama = await tauriInvoke<RustOllamaStatus>('check_ollama_status', { endpoint: null });
@@ -489,6 +537,7 @@ export async function runInstallerFlow(
     ollama.running ? `Ollama v${ollama.version ?? 'local'} running` : 'Ollama daemon not running',
     ollama.running ? undefined : ollama.error ?? 'Install Ollama from https://ollama.com/',
   );
+  checkDesktopAbort();
 
   let plannerMatch = matchOllamaModel(ollama.installed_models, pair.planner.ollamaTag);
   let coderMatch = matchOllamaModel(ollama.installed_models, pair.coder.ollamaTag);
@@ -496,21 +545,43 @@ export async function runInstallerFlow(
   let hasCoder = coderMatch.installed;
 
   if (ollama.running && !hasPlanner) {
+    emitDesktopProgress(11, 'planner_model', `Pulling ${pair.planner.ollamaTag} via Ollama...`);
     const pull = await tauriInvoke<RustCommandOutput>('pull_ollama_model', { modelTag: pair.planner.ollamaTag });
-    hasPlanner = pull.success;
+    if (pull.success) {
+      ollama = await tauriInvoke<RustOllamaStatus>('check_ollama_status', { endpoint: null });
+      plannerMatch = matchOllamaModel(ollama.installed_models, pair.planner.ollamaTag);
+      hasPlanner = plannerMatch.installed || pull.success;
+    }
   }
+  checkDesktopAbort();
   if (ollama.running && !hasCoder) {
+    emitDesktopProgress(12, 'coder_model', `Pulling ${pair.coder.ollamaTag} via Ollama...`);
     const pull = await tauriInvoke<RustCommandOutput>('pull_ollama_model', { modelTag: pair.coder.ollamaTag });
-    hasCoder = pull.success;
+    if (pull.success) {
+      ollama = await tauriInvoke<RustOllamaStatus>('check_ollama_status', { endpoint: null });
+      coderMatch = matchOllamaModel(ollama.installed_models, pair.coder.ollamaTag);
+      hasCoder = coderMatch.installed || pull.success;
+    }
   }
 
   setStage(11, hasPlanner ? 'completed' : 'failed', hasPlanner ? 100 : 0, plannerMatch.matchedTag ?? pair.planner.ollamaTag, hasPlanner ? undefined : plannerMatch.reason);
   setStage(12, hasCoder ? 'completed' : 'failed', hasCoder ? 100 : 0, coderMatch.matchedTag ?? pair.coder.ollamaTag, hasCoder ? undefined : coderMatch.reason);
   setStage(13, hasPlanner && hasCoder ? 'completed' : 'failed', hasPlanner && hasCoder ? 100 : 0, hasPlanner && hasCoder ? 'Local model manifests verified' : 'Waiting for local models');
+  checkDesktopAbort();
 
   if (!toolchain.blender_found && toolchain.winget_available && hw.is_windows) {
+    emitDesktopProgress(15, 'blender_install', 'Installing Blender via winget (BlenderFoundation.Blender)...');
     try {
       await tauriInvoke<RustCommandOutput>('install_winget_package', { packageId: 'BlenderFoundation.Blender' });
+      toolchain = await tauriInvoke<RustToolchainSnapshot>('detect_toolchain', { customUePath: null });
+    } catch {
+      // Honest failure recorded below
+    }
+  }
+  if ((!toolchain.cpp_compiler_found || (hw.is_windows && !toolchain.windows_sdk_found)) && toolchain.winget_available && hw.is_windows) {
+    emitDesktopProgress(16, 'cpp_toolchain', 'Installing MSVC 2022 Build Tools via winget...');
+    try {
+      await tauriInvoke<RustCommandOutput>('install_winget_package', { packageId: 'Microsoft.VisualStudio.2022.BuildTools' });
       toolchain = await tauriInvoke<RustToolchainSnapshot>('detect_toolchain', { customUePath: null });
     } catch {
       // Honest failure recorded below
@@ -643,6 +714,7 @@ export async function runInstallerFlow(
   };
 
   await tauriInvoke('save_install_state', { state });
+  emitDesktopProgress(20, 'readiness_check', state.summary, 'completed', undefined, 100);
   return state;
 }
 
@@ -904,12 +976,13 @@ export async function generateGameProjectFlow(params: {
 
   // PHASE 3: PROJECT
   updatePhase('PROJECT', 'running', `Generating UE5 project (detected=${toolchain.preferred_unreal?.version ?? '5.4 fallback'})...`);
+  const sceneDirection = selectSceneDirectionForSpec(spec, null);
   const baseFiles = new UnrealProjectGenerator().generateBaseProject(
     spec,
     toolchain.preferred_unreal?.version ?? null,
-    { economyMode: Boolean(params.economyMode), vramGb: hwProfile.vramGb },
+    { economyMode: Boolean(params.economyMode), vramGb: hwProfile.vramGb, sceneDirection },
   );
-  updatePhase('PROJECT', 'completed', `${baseFiles.length} UE5 base files generated (UE ${toolchain.preferred_unreal?.version ?? '5.4'})`);
+  updatePhase('PROJECT', 'completed', `${baseFiles.length} UE5 base files generated (${sceneDirection.weatherPreset} · ${sceneDirection.assetSourceMode})`);
   if (signal?.aborted) return makeCancelledResult(undefined, spec.projectSlug);
 
   // PHASE 6: GAMEPLAY (prepared before disk write & build)
@@ -1350,6 +1423,9 @@ export async function generateGameProjectFlow(params: {
     createdAssets: exportedAssets,
     executionLogs: logs,
     acceptanceReport,
+    assetSourceMode: sceneDirection.assetSourceMode,
+    weatherPreset: sceneDirection.weatherPreset,
+    polyHavenAttributed: true,
     finalSummary: readyForWin64Play
       ? {
           ar: 'تم إنشاء المشروع وبناؤه واستيراد الأصول وتشغيل سكربتات UE5 واختباراته بنجاح.',

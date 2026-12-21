@@ -900,6 +900,20 @@ export function CreateGameScreen({
                   {t.noAssets}
                 </div>
               )}
+              <div className="px-4 py-2 text-[11px] text-[#64748B] flex items-center justify-between">
+                <span>
+                  Starter HDRIs &amp; PBR materials:{' '}
+                  <a
+                    href="https://polyhaven.com"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline hover:text-[#CBD5E1]"
+                  >
+                    Powered by Poly Haven
+                  </a>{' '}
+                  (CC0)
+                </span>
+              </div>
             </div>
           )}
 

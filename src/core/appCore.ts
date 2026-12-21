@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { buildAcceptanceTestReport, evaluateReadyForWin64Play } from './acceptanceTest';
 import {
   AIModelManager,
@@ -9,7 +11,17 @@ import {
   selectOptimalModelsForHardware,
   VERIFIED_OPEN_SOURCE_MODELS,
 } from './aiModelManager';
+import {
+  POLY_HAVEN_ATTRIBUTION,
+  PolyHavenClient,
+  selectSceneDirectionForSpec,
+} from './assetLibrary';
 import { AssetPipeline } from './assetPipeline';
+import {
+  cacheStarterPolyHavenPack,
+  ensureAssetVaultStructure,
+  scanAssetVault,
+} from './assetVaultFs';
 import { AutoQAEngine } from './autoQAEngine';
 import { BuildManager, type DetectedToolchain } from './buildManager';
 import { CodeGenerationEngine, syncBuildCsDependencies } from './codeGenerator';
@@ -262,31 +274,72 @@ export class ApplicationCore {
   ): Promise<InstallStateRecord> {
     const runId = options?.runId ?? `inst_${Date.now()}`;
     const startedAtMs = Date.now();
+    const execFileAsync = promisify(execFile);
+    const tryWingetInstall = async (
+      packageId: string,
+      signal?: AbortSignal,
+    ): Promise<{ attempted: boolean; ok: boolean; detail: string }> => {
+      if (process.platform !== 'win32' || process.env.CI === 'true') {
+        return { attempted: false, ok: false, detail: 'winget skipped outside interactive Windows host.' };
+      }
+      try {
+        await execFileAsync(
+          'winget',
+          [
+            'install',
+            '--id',
+            packageId,
+            '-e',
+            '--accept-package-agreements',
+            '--accept-source-agreements',
+          ],
+          { signal, timeout: 600_000, windowsHide: true },
+        );
+        return { attempted: true, ok: true, detail: `Installed ${packageId} via winget.` };
+      } catch (err) {
+        return {
+          attempted: true,
+          ok: false,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
     const emit = (
       phaseId: number,
       phaseKey: string,
       operation: string,
       status: InstallerProgressEvent['status'] = 'running',
       error?: string,
+      downloadedBytes = 0,
+      totalBytes: number | null = null,
+      speedBytesPerSec: number | null = null,
+      etaSecondsOverride?: number | null,
+      percentOverride?: number,
     ) => {
-      const percent = Math.min(100, Math.max(0, Math.round((phaseId / 20) * 100)));
+      const percent =
+        typeof percentOverride === 'number'
+          ? Math.min(100, Math.max(0, Math.round(percentOverride)))
+          : Math.min(100, Math.max(0, Math.round((phaseId / 20) * 100)));
       const elapsedSec = Math.max(0.05, (Date.now() - startedAtMs) / 1000);
       const estimatedTotalSec = percent > 0 ? (elapsedSec * 100) / percent : null;
       const etaSeconds =
-        status === 'completed'
-          ? 0
-          : estimatedTotalSec !== null
-          ? Math.max(0, Math.round(estimatedTotalSec - elapsedSec))
-          : null;
+        etaSecondsOverride !== undefined
+          ? etaSecondsOverride
+          : status === 'completed'
+            ? 0
+            : estimatedTotalSec !== null
+              ? Math.max(0, Math.round(estimatedTotalSec - elapsedSec))
+              : null;
       options?.onProgress?.({
         runId,
         phaseId,
         phaseKey,
         operation,
         percent,
-        downloadedBytes: 0,
-        totalBytes: null,
-        speedBytesPerSec: null,
+        downloadedBytes,
+        totalBytes,
+        speedBytesPerSec,
         etaSeconds,
         status,
         error,
@@ -414,15 +467,30 @@ export class ApplicationCore {
       );
       assertNotAborted(options?.signal);
 
-      // 9. Prerequisites & write permissions
+      // 9. Prerequisites, Asset Vault folders, starter CC0 cache & write permissions
       const permCheck = checkWorkspaceWritePermissions(this.projectManager.getProjectsRoot());
       if (permCheck.writable) {
         fs.mkdirSync(path.resolve(process.cwd(), 'workspace'), { recursive: true });
+        const vault = ensureAssetVaultStructure();
+        let starterNote = '';
+        try {
+          const starter = await cacheStarterPolyHavenPack(
+            vault.vaultRoot,
+            new PolyHavenClient({ timeoutMs: 2500 }),
+            options?.signal,
+          );
+          starterNote = starter.offline
+            ? ' · Poly Haven offline (fallback ready)'
+            : ` · Poly Haven CC0 cached (${starter.downloadedCount} new, ${starter.cachedCount} ready)`;
+        } catch {
+          starterNote = ' · Poly Haven cache skipped';
+        }
+        assertNotAborted(options?.signal);
         setStage(
           9,
           'completed',
           100,
-          `Node.js ${process.version}, workspace directories & write permissions verified`,
+          `Node.js ${process.version}, workspace & asset_vault/ (${vault.subdirs.length} folders) verified${starterNote}`,
         );
       } else {
         setStage(
@@ -434,26 +502,69 @@ export class ApplicationCore {
         );
       }
 
-      // 10. Ollama
-      if (ollama.running) {
-        setStage(10, 'completed', 100, `Ollama v${ollama.version} running at ${ollama.endpoint}`);
+      // 10. Ollama (install via winget on Windows if missing & available)
+      let currentOllama = ollama;
+      if (!currentOllama.running && hw.isWindows && toolchain.wingetAvailable) {
+        emit(10, 'ollama_install', 'Installing Ollama via winget (Ollama.Ollama)...');
+        const installRes = await tryWingetInstall('Ollama.Ollama', options?.signal);
+        if (installRes.attempted && installRes.ok) {
+          currentOllama = await raceWithAbort(
+            this.modelManager.checkStatus(options?.signal),
+            options?.signal,
+          );
+        }
+      }
+      if (currentOllama.running) {
+        setStage(10, 'completed', 100, `Ollama v${currentOllama.version} running at ${currentOllama.endpoint}`);
       } else {
         setStage(
           10,
           'failed',
           0,
-          `Ollama daemon not detected at ${ollama.endpoint}`,
-          ollama.error ?? 'Install Ollama via https://ollama.com/ or Windows installer script.',
+          `Ollama daemon not detected at ${currentOllama.endpoint}`,
+          currentOllama.error ?? 'Install Ollama via https://ollama.com/ or winget.',
         );
       }
 
-      // 11. Planner model
+      // 11. Planner model (auto-pull when Ollama is running and model is missing)
       const prevPlannerOk = previous?.stages.find((s) => s.id === 11)?.status === 'completed';
-      const plannerMatch = matchOllamaModel(
-        ollama.installedModels,
+      let plannerMatch = matchOllamaModel(
+        currentOllama.installedModels,
         modelPair.planner.ollamaTag,
-        ollama.modelDetails,
+        currentOllama.modelDetails,
       );
+      if (currentOllama.running && !plannerMatch.installed) {
+        emit(11, 'planner_model', `Downloading ${modelPair.planner.ollamaTag}...`);
+        const pullRes = await this.modelManager.pullModel(
+          modelPair.planner.ollamaTag,
+          (p) => {
+            emit(
+              11,
+              'planner_model',
+              `Pulling ${modelPair.planner.ollamaTag}: ${p.status} (${p.percent}%)`,
+              'running',
+              undefined,
+              p.completedBytes,
+              p.totalBytes,
+              p.speedBytesPerSec,
+              p.etaSeconds,
+            );
+          },
+          options?.signal,
+        );
+        assertNotAborted(options?.signal);
+        if (pullRes.ok) {
+          currentOllama = await raceWithAbort(
+            this.modelManager.checkStatus(options?.signal),
+            options?.signal,
+          );
+          plannerMatch = matchOllamaModel(
+            currentOllama.installedModels,
+            modelPair.planner.ollamaTag,
+            currentOllama.modelDetails,
+          );
+        }
+      }
       const hasPlanner = plannerMatch.installed;
       setStage(
         11,
@@ -465,13 +576,45 @@ export class ApplicationCore {
         hasPlanner ? undefined : plannerMatch.reason,
       );
 
-      // 12. Coder model
+      // 12. Coder model (auto-pull when Ollama is running and model is missing)
       const prevCoderOk = previous?.stages.find((s) => s.id === 12)?.status === 'completed';
-      const coderMatch = matchOllamaModel(
-        ollama.installedModels,
+      let coderMatch = matchOllamaModel(
+        currentOllama.installedModels,
         modelPair.coder.ollamaTag,
-        ollama.modelDetails,
+        currentOllama.modelDetails,
       );
+      if (currentOllama.running && !coderMatch.installed) {
+        emit(12, 'coder_model', `Downloading ${modelPair.coder.ollamaTag}...`);
+        const pullRes = await this.modelManager.pullModel(
+          modelPair.coder.ollamaTag,
+          (p) => {
+            emit(
+              12,
+              'coder_model',
+              `Pulling ${modelPair.coder.ollamaTag}: ${p.status} (${p.percent}%)`,
+              'running',
+              undefined,
+              p.completedBytes,
+              p.totalBytes,
+              p.speedBytesPerSec,
+              p.etaSeconds,
+            );
+          },
+          options?.signal,
+        );
+        assertNotAborted(options?.signal);
+        if (pullRes.ok) {
+          currentOllama = await raceWithAbort(
+            this.modelManager.checkStatus(options?.signal),
+            options?.signal,
+          );
+          coderMatch = matchOllamaModel(
+            currentOllama.installedModels,
+            modelPair.coder.ollamaTag,
+            currentOllama.modelDetails,
+          );
+        }
+      }
       const hasCoder = coderMatch.installed;
       setStage(
         12,
@@ -509,26 +652,63 @@ export class ApplicationCore {
           : 'Requires official Epic Games Launcher sign-in & UE5 license acceptance (https://www.unrealengine.com/).',
       );
 
-      // 15. Blender
+      // 15. Blender (auto-install via winget on Windows if missing)
+      let currentToolchain = toolchain;
+      if (!currentToolchain.blenderFound && hw.isWindows && currentToolchain.wingetAvailable) {
+        emit(15, 'blender_install', 'Installing Blender via winget (BlenderFoundation.Blender)...');
+        const blRes = await tryWingetInstall('BlenderFoundation.Blender', options?.signal);
+        if (blRes.attempted && blRes.ok) {
+          currentToolchain = await raceWithAbort(
+            this.buildManager.detectToolchain(
+              this.installPaths.unrealEnginePath,
+              this.installPaths.blenderPath,
+              options?.signal,
+            ),
+            options?.signal,
+          );
+        }
+      }
       setStage(
         15,
-        toolchain.blenderFound ? 'completed' : 'failed',
-        toolchain.blenderFound ? 100 : 0,
-        toolchain.blenderFound
-          ? `${toolchain.blenderVersion} at ${toolchain.blenderPath}`
+        currentToolchain.blenderFound ? 'completed' : 'failed',
+        currentToolchain.blenderFound ? 100 : 0,
+        currentToolchain.blenderFound
+          ? `${currentToolchain.blenderVersion} at ${currentToolchain.blenderPath}`
           : 'Blender not detected on this host.',
-        toolchain.blenderFound ? undefined : 'Install Blender from https://www.blender.org/.',
+        currentToolchain.blenderFound ? undefined : 'Install Blender from https://www.blender.org/.',
       );
 
-      // 16. C++ Toolchain & Windows SDK
-      const cppAndSdkOk = toolchain.cppCompilerFound && (!hw.isWindows || toolchain.windowsSdkFound);
+      // 16. C++ Toolchain & Windows SDK (auto-install MSVC Build Tools via winget on Windows if missing)
+      if (
+        hw.isWindows &&
+        (!currentToolchain.cppCompilerFound || !currentToolchain.windowsSdkFound) &&
+        currentToolchain.wingetAvailable
+      ) {
+        emit(16, 'cpp_toolchain', 'Installing MSVC 2022 Build Tools via winget...');
+        const vsRes = await tryWingetInstall(
+          'Microsoft.VisualStudio.2022.BuildTools',
+          options?.signal,
+        );
+        if (vsRes.attempted && vsRes.ok) {
+          currentToolchain = await raceWithAbort(
+            this.buildManager.detectToolchain(
+              this.installPaths.unrealEnginePath,
+              this.installPaths.blenderPath,
+              options?.signal,
+            ),
+            options?.signal,
+          );
+        }
+      }
+      const cppAndSdkOk =
+        currentToolchain.cppCompilerFound && (!hw.isWindows || currentToolchain.windowsSdkFound);
       setStage(
         16,
         cppAndSdkOk ? 'completed' : 'failed',
         cppAndSdkOk ? 100 : 0,
         hw.isWindows
-          ? `${toolchain.cppCompilerDetail} · SDK: ${toolchain.windowsSdkFound ? toolchain.windowsSdkVersion : 'MISSING'}`
-          : toolchain.cppCompilerDetail,
+          ? `${currentToolchain.cppCompilerDetail} · SDK: ${currentToolchain.windowsSdkFound ? currentToolchain.windowsSdkVersion : 'MISSING'}`
+          : currentToolchain.cppCompilerDetail,
         cppAndSdkOk ? undefined : 'Visual Studio 2022 C++ Build Tools and Windows 10/11 SDK required on Windows.',
       );
 
@@ -553,8 +733,8 @@ export class ApplicationCore {
         : 'UNSIGNED';
       const readinessReport = evaluateSystemReadiness({
         hardware: hw,
-        ollama,
-        toolchain,
+        ollama: currentOllama,
+        toolchain: currentToolchain,
         modelPair,
         workspaceWritable: permCheck.writable,
         workspaceError: permCheck.error,
@@ -880,15 +1060,24 @@ export class ApplicationCore {
       updateStep(3, 'completed', `${plan.subsystems.length} subsystems across ${plan.phases.length} phases`);
       updatePhase('PLAN', 'completed', `${plan.subsystems.length} subsystems · ${plan.phases.length} build phases`);
 
-      // PHASE 3 — PROJECT (dynamic UE5 version & Lumen/Nanite vs Economy/VRAM fallback)
+      // PHASE 3 — PROJECT (dynamic UE5 version, Scene Director vault/CC0 match, & Lumen/Nanite vs Economy/VRAM fallback)
       assertNotAborted(params.signal);
+      let vaultManifest = null;
+      try {
+        vaultManifest = scanAssetVault();
+      } catch {
+        vaultManifest = null;
+      }
+      const sceneDirection = selectSceneDirectionForSpec(spec, vaultManifest);
+      log(`SceneDirector: preset=${sceneDirection.weatherPreset}, mode=${sceneDirection.assetSourceMode}, ${POLY_HAVEN_ATTRIBUTION}`);
       const baseFiles = this.unrealGenerator.generateBaseProject(spec, toolchain.unrealVersion, {
         economyMode: Boolean(params.economyMode),
         vramGb: hw.vramGb,
+        sceneDirection,
       });
       updateStep(4, 'completed', `${spec.projectName}.uproject (UE ${toolchain.unrealVersion ?? '5.4 target'})`);
-      updateStep(5, 'completed', `Target.cs, Build.cs, DefaultEngine/Game/Input/Editor.ini, GDD/TDD`);
-      updatePhase('PROJECT', 'completed', `${spec.projectName}.uproject + configs + GDD/TDD`);
+      updateStep(5, 'completed', `Target.cs, Build.cs, DefaultEngine/Game/Input/Editor.ini, SceneDirector, GDD/TDD`);
+      updatePhase('PROJECT', 'completed', `${spec.projectName}.uproject + ${sceneDirection.weatherPreset} (${sceneDirection.assetSourceMode})`);
 
       // PHASE 6 — GAMEPLAY C++ Subsystems (+ local Qwen2.5-Coder extension class)
       assertNotAborted(params.signal);
@@ -1435,6 +1624,9 @@ export class ApplicationCore {
         createdAssets: exportedAssets,
         executionLogs,
         acceptanceReport,
+        assetSourceMode: sceneDirection.assetSourceMode,
+        weatherPreset: sceneDirection.weatherPreset,
+        polyHavenAttributed: true,
         finalSummary: readyForWin64Play
           ? {
               ar: 'تم إنشاء المشروع وبناؤه واستيراد الأصول وتشغيل سكربتات UE5 واختباراته بنجاح.',

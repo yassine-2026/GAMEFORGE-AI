@@ -132,6 +132,26 @@ export const VERIFIED_OPEN_SOURCE_MODELS: OpenSourceModelSpec[] = [
       en: 'Lightweight coding model for Economy Mode on constrained hardware.',
     },
   },
+  {
+    id: 'coder-qwen25-32b',
+    role: 'coder',
+    ollamaTag: 'qwen2.5-coder:32b-instruct-q4_K_M',
+    displayName: 'Qwen 2.5 Coder 32B (Q4_K_M)',
+    family: 'Qwen 2.5 Coder',
+    parameterSize: '32B',
+    quantization: 'Q4_K_M',
+    license: 'Apache-2.0',
+    sourceUrl: 'https://ollama.com/library/qwen2.5-coder',
+    downloadSizeGb: 19.0,
+    minRamGb: 48,
+    minVramGb: 24,
+    tier: 'workstation',
+    multilingualArabic: true,
+    description: {
+      ar: 'نموذج برمجة فائق الدقة لأجهزة محطات العمل (48+ GB RAM و 24+ GB VRAM).',
+      en: 'High-precision flagship UE5 C++ & Python coding model for 48+ GB RAM / 24+ GB VRAM workstations.',
+    },
+  },
 ];
 
 export interface ParsedOllamaModelRef {
@@ -208,6 +228,14 @@ export const DOCUMENTED_MODEL_ALIASES: Record<string, string[]> = {
   'qwen2.5:7b': ['qwen2.5:7b', 'qwen2.5:7b-instruct-q4_k_m'],
   'qwen2.5:3b-instruct-q4_k_m': ['qwen2.5:3b-instruct-q4_k_m', 'qwen2.5:3b'],
   'qwen2.5:3b': ['qwen2.5:3b', 'qwen2.5:3b-instruct-q4_k_m'],
+  'qwen2.5-coder:32b-instruct-q4_k_m': [
+    'qwen2.5-coder:32b-instruct-q4_k_m',
+    'qwen2.5-coder:32b',
+  ],
+  'qwen2.5-coder:32b': [
+    'qwen2.5-coder:32b',
+    'qwen2.5-coder:32b-instruct-q4_k_m',
+  ],
   'qwen2.5-coder:14b-instruct-q4_k_m': [
     'qwen2.5-coder:14b-instruct-q4_k_m',
     'qwen2.5-coder:14b',
@@ -367,10 +395,14 @@ export function selectOptimalModelsForHardware(
       (m) => m.role === 'planner' && m.tier === targetTier,
     ) ?? VERIFIED_OPEN_SOURCE_MODELS[2];
 
+  const useFlagship32B =
+    targetTier === 'workstation' && hw.totalRamGb >= 48 && hw.vramGb >= 24;
   const coder =
-    VERIFIED_OPEN_SOURCE_MODELS.find(
-      (m) => m.role === 'coder' && m.tier === targetTier,
-    ) ?? VERIFIED_OPEN_SOURCE_MODELS[5];
+    (useFlagship32B
+      ? VERIFIED_OPEN_SOURCE_MODELS.find((m) => m.id === 'coder-qwen25-32b')
+      : VERIFIED_OPEN_SOURCE_MODELS.find(
+          (m) => m.role === 'coder' && m.tier === targetTier && m.id !== 'coder-qwen25-32b',
+        )) ?? VERIFIED_OPEN_SOURCE_MODELS[5];
 
   const reviewer = targetTier === 'workstation' ? coder : planner;
   const profileLabel = getHardwareProfileLabel(targetTier);
@@ -916,4 +948,248 @@ export class AIModelManager {
       cleanup();
     }
   }
+
+  /**
+   * Streams real NDJSON download progress from Ollama POST /api/pull.
+   * Never fakes download bytes or speed when daemon is offline or HTTP fails.
+   */
+  async pullModel(
+    modelTag: string,
+    onProgress?: (progress: {
+      status: string;
+      completedBytes: number;
+      totalBytes: number | null;
+      percent: number;
+      speedBytesPerSec: number | null;
+      etaSeconds: number | null;
+    }) => void,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; status: string; downloadedBytes: number; error?: string }> {
+    const parsed = parseOllamaModelRef(modelTag);
+    if (!parsed) {
+      return { ok: false, status: 'invalid_tag', downloadedBytes: 0, error: `Invalid model tag: ${modelTag}` };
+    }
+    if (signal?.aborted) {
+      return { ok: false, status: 'cancelled', downloadedBytes: 0, error: 'Model pull cancelled.' };
+    }
+
+    const startedMs = Date.now();
+    const { controller, cleanup } = createLinkedController(1_800_000, signal);
+    let lastCompleted = 0;
+    let finalStatus = 'starting';
+
+    try {
+      const res = await fetch(`${this.endpoint}/api/pull`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ model: modelTag, stream: true }),
+      });
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        return {
+          ok: false,
+          status: 'http_error',
+          downloadedBytes: lastCompleted,
+          error: `Ollama /api/pull HTTP ${res.status}: ${body}`,
+        };
+      }
+
+      const reader = res.body?.getReader();
+      if (!reader) {
+        const json = (await res.json().catch(() => ({}))) as { status?: string; error?: string };
+        if (json.error) {
+          return { ok: false, status: 'failed', downloadedBytes: 0, error: json.error };
+        }
+        return { ok: true, status: json.status ?? 'success', downloadedBytes: 0 };
+      }
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const evt = JSON.parse(trimmed) as {
+              status?: string;
+              completed?: number;
+              total?: number;
+              error?: string;
+            };
+            if (evt.error) {
+              return { ok: false, status: 'failed', downloadedBytes: lastCompleted, error: evt.error };
+            }
+            if (evt.status) finalStatus = evt.status;
+            const completed = typeof evt.completed === 'number' ? evt.completed : lastCompleted;
+            lastCompleted = completed;
+            const total = typeof evt.total === 'number' && evt.total > 0 ? evt.total : null;
+            const elapsedSec = Math.max(0.1, (Date.now() - startedMs) / 1000);
+            const speedBytesPerSec = completed > 0 ? Math.round(completed / elapsedSec) : null;
+            const percent =
+              finalStatus === 'success'
+                ? 100
+                : total
+                  ? Math.min(99, Math.round((completed / total) * 100))
+                  : 0;
+            const etaSeconds =
+              total && speedBytesPerSec && speedBytesPerSec > 0
+                ? Math.max(0, Math.round((total - completed) / speedBytesPerSec))
+                : null;
+
+            onProgress?.({
+              status: finalStatus,
+              completedBytes: completed,
+              totalBytes: total,
+              percent,
+              speedBytesPerSec,
+              etaSeconds,
+            });
+          } catch {
+            // Skip malformed NDJSON fragment
+          }
+        }
+      }
+
+      if (buffer.trim()) {
+        try {
+          const evt = JSON.parse(buffer.trim()) as { status?: string; error?: string };
+          if (evt.error) {
+            return { ok: false, status: 'failed', downloadedBytes: lastCompleted, error: evt.error };
+          }
+          if (evt.status) finalStatus = evt.status;
+        } catch {
+          // Ignore trailing noise
+        }
+      }
+
+      return {
+        ok: true,
+        status: finalStatus,
+        downloadedBytes: lastCompleted,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: signal?.aborted ? 'cancelled' : 'failed',
+        downloadedBytes: lastCompleted,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      cleanup();
+    }
+  }
 }
+
+export interface CloudProviderConfig {
+  enabled: boolean;
+  provider: 'none' | 'openai_compatible' | 'anthropic' | 'gemini';
+  endpoint: string;
+  model: string;
+  envKeyName: string;
+}
+
+export const DEFAULT_CLOUD_PROVIDER_CONFIG: CloudProviderConfig = {
+  enabled: false,
+  provider: 'none',
+  endpoint: '',
+  model: '',
+  envKeyName: '',
+};
+
+/**
+ * Strictly opt-in cloud adapter check. Disabled by default; reads API credentials
+ * solely from runtime environment variables (never hardcoded or logged).
+ */
+export function resolveOptInCloudProvider(
+  config: Partial<CloudProviderConfig> | undefined,
+  env: Record<string, string | undefined> = {},
+): { active: boolean; reason: string; provider: CloudProviderConfig['provider']; model: string } {
+  if (!config?.enabled || !config.provider || config.provider === 'none') {
+    return {
+      active: false,
+      reason: 'Cloud provider disabled (local Ollama Qwen 2.5 models remain primary).',
+      provider: 'none',
+      model: '',
+    };
+  }
+  const keyName = (config.envKeyName ?? '').trim();
+  const hasKey = Boolean(keyName && /^[A-Z0-9_]{3,64}$/.test(keyName) && env[keyName]?.trim());
+  if (!hasKey) {
+    return {
+      active: false,
+      reason: `Opt-in cloud provider "${config.provider}" requires environment variable ${keyName || '<UNSPECIFIED>'} — staying local.`,
+      provider: config.provider,
+      model: config.model ?? '',
+    };
+  }
+  return {
+    active: true,
+    reason: `Opt-in cloud provider "${config.provider}" enabled via ${keyName}.`,
+    provider: config.provider,
+    model: config.model ?? '',
+  };
+}
+
+export interface External3DGeneratorConfig {
+  enabled: boolean;
+  backend: 'none' | 'trellis' | 'hunyuan3d' | 'triposr';
+  endpoint: string;
+}
+
+export const DEFAULT_EXTERNAL_3D_CONFIG: External3DGeneratorConfig = {
+  enabled: false,
+  backend: 'none',
+  endpoint: 'http://127.0.0.1:8080',
+};
+
+/**
+ * Validates that any optional local 3D generator server (TRELLIS / Hunyuan3D / TripoSR)
+ * is strictly bound to loopback (127.0.0.1 / localhost) and skips gracefully if offline.
+ */
+export async function probeOptInLocal3DGenerator(
+  config?: Partial<External3DGeneratorConfig>,
+  signal?: AbortSignal,
+): Promise<{ available: boolean; backend: External3DGeneratorConfig['backend']; reason: string }> {
+  const backend = config?.backend ?? 'none';
+  if (!config?.enabled || backend === 'none') {
+    return { available: false, backend: 'none', reason: 'Optional external 3D generator disabled.' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(config.endpoint ?? DEFAULT_EXTERNAL_3D_CONFIG.endpoint);
+  } catch {
+    return { available: false, backend, reason: 'Invalid external 3D endpoint URL.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost') {
+    return {
+      available: false,
+      backend,
+      reason: `Blocked non-loopback external 3D host "${host}" (127.0.0.1 required).`,
+    };
+  }
+
+  const { controller, cleanup } = createLinkedController(1500, signal);
+  try {
+    const res = await fetch(`${parsed.origin}/health`, { signal: controller.signal });
+    if (!res.ok) {
+      return { available: false, backend, reason: `${backend} returned HTTP ${res.status}; skipped.` };
+    }
+    return { available: true, backend, reason: `Local ${backend} 3D server reachable at ${parsed.origin}.` };
+  } catch {
+    return { available: false, backend, reason: `Local ${backend} 3D server offline; skipped gracefully.` };
+  } finally {
+    cleanup();
+  }
+}
+
